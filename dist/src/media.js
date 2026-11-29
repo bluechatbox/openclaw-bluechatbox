@@ -1,0 +1,96 @@
+import fs from "node:fs";
+import path from "node:path";
+import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
+const DEFAULT_MAX_IN_MB = 16;
+const MAX_OUT_BYTES = 10 * 1024 * 1024;
+const IMG = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g;
+const FILE = /\[file:([^\]|]*)\|(\d+)\|([^\]]*)\]\((https?:\/\/[^)\s]+)\)/g;
+function dims(url) {
+  const h = url.split("#")[1];
+  if (!h) return {};
+  const p = new URLSearchParams(h);
+  const w = Number(p.get("w")), hh = Number(p.get("h"));
+  return { width: w > 0 ? w : void 0, height: hh > 0 ? hh : void 0 };
+}
+function parseAttachments(content) {
+  const items = [];
+  let text = content;
+  text = text.replace(FILE, (_m, name, bytes, mime, url) => {
+    items.push({ kind: "file", url, name, bytes: Number(bytes), mime: mime || void 0, ...dims(url) });
+    return "";
+  });
+  text = text.replace(IMG, (_m, url) => {
+    items.push({ kind: "image", url, ...dims(url) });
+    return "";
+  });
+  return { text: text.trim(), items };
+}
+const EXT = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+  "image/heic": ".heic",
+  "application/pdf": ".pdf",
+  "video/mp4": ".mp4",
+  "video/quicktime": ".mov",
+  "video/webm": ".webm",
+  "audio/mpeg": ".mp3",
+  "audio/mp4": ".m4a",
+  "audio/ogg": ".ogg",
+  "audio/webm": ".webm",
+  "audio/aac": ".aac",
+  "text/plain": ".txt",
+  "text/csv": ".csv",
+  "text/markdown": ".md",
+  "application/json": ".json",
+  "application/zip": ".zip"
+};
+const MIME_BY_EXT = Object.fromEntries(Object.entries(EXT).map(([m, e]) => [e, m]));
+MIME_BY_EXT[".jpeg"] = "image/jpeg";
+MIME_BY_EXT[".htm"] = "text/html";
+MIME_BY_EXT[".html"] = "text/html";
+function safeName(name, mime) {
+  let n = path.basename(name || "").replace(/[^\w.\- ]+/g, "_").replace(/^\.+/, "").trim().slice(0, 80);
+  if (!n) n = "file";
+  if (!path.extname(n) && mime && EXT[mime]) n += EXT[mime];
+  return n;
+}
+async function downloadAttachment(a, maxBytes, signal) {
+  const fallback = a.kind === "image" ? "image" : "file";
+  const name = safeName(a.name ?? fallback, a.mime);
+  if (a.bytes && a.bytes > maxBytes) return { ok: false, reason: "too_large", name };
+  try {
+    const signals = [AbortSignal.timeout(3e4), ...signal ? [signal] : []];
+    const res = await fetch(a.url, { signal: AbortSignal.any(signals) });
+    if (!res.ok || !res.body) return { ok: false, reason: "failed", name };
+    if (Number(res.headers.get("content-length") || 0) > maxBytes) return { ok: false, reason: "too_large", name };
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of res.body) {
+      total += chunk.length;
+      if (total > maxBytes) return { ok: false, reason: "too_large", name };
+      chunks.push(Buffer.from(chunk));
+    }
+    const contentType = a.mime || res.headers.get("content-type")?.split(";")[0].trim() || void 0;
+    const fileName = safeName(a.name ?? fallback, contentType);
+    const stored = await saveMediaBuffer(Buffer.concat(chunks), contentType, "inbound", maxBytes, fileName);
+    const file = stored.path;
+    return { ok: true, saved: { path: file, contentType: stored.contentType ?? contentType, fileName, bytes: total } };
+  } catch {
+    return { ok: false, reason: "failed", name };
+  }
+}
+function readLocalFile(p) {
+  const st = fs.statSync(p);
+  if (!st.isFile()) throw new Error(`${p} is not a file`);
+  if (st.size > MAX_OUT_BYTES) throw new Error(`File is ${(st.size / 1048576).toFixed(1)} MB; BlueChatBox accepts up to 10 MB per file`);
+  return { data: fs.readFileSync(p).toString("base64"), filename: path.basename(p), mime: MIME_BY_EXT[path.extname(p).toLowerCase()] };
+}
+export {
+  DEFAULT_MAX_IN_MB,
+  MAX_OUT_BYTES,
+  downloadAttachment,
+  parseAttachments,
+  readLocalFile
+};

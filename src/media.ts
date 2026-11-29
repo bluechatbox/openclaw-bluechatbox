@@ -1,0 +1,88 @@
+// Photos and files for the BlueChatBox channel.
+// Incoming: BlueChatBox puts attachments in message text as tokens:
+//   images  ![image](URL#w=..&h=..)
+//   files   [file:NAME|BYTES|MIME](URL)
+// We turn those into local files that OpenClaw can read. Outgoing: local files go up through send_file as base64.
+import fs from "node:fs";
+import path from "node:path";
+import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
+
+export const DEFAULT_MAX_IN_MB = 16;            // OpenClaw's own shared media limit is 16 MB by default (agents.defaults.mediaMaxMb)
+export const MAX_OUT_BYTES = 10 * 1024 * 1024;  // BlueChatBox send_file data_base64 cap
+
+export type Attachment = { kind: "image" | "file"; url: string; name?: string; bytes?: number; mime?: string; width?: number; height?: number };
+
+const IMG = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g;
+const FILE = /\[file:([^\]|]*)\|(\d+)\|([^\]]*)\]\((https?:\/\/[^)\s]+)\)/g;
+
+function dims(url: string): { width?: number; height?: number } {
+  const h = url.split("#")[1];
+  if (!h) return {};
+  const p = new URLSearchParams(h);
+  const w = Number(p.get("w")), hh = Number(p.get("h"));
+  return { width: w > 0 ? w : undefined, height: hh > 0 ? hh : undefined };
+}
+
+export function parseAttachments(content: string): { text: string; items: Attachment[] } {
+  const items: Attachment[] = [];
+  let text = content;
+  text = text.replace(FILE, (_m, name, bytes, mime, url) => {
+    items.push({ kind: "file", url, name, bytes: Number(bytes), mime: mime || undefined, ...dims(url) });
+    return "";
+  });
+  text = text.replace(IMG, (_m, url) => { items.push({ kind: "image", url, ...dims(url) }); return ""; });
+  return { text: text.trim(), items };
+}
+
+const EXT: Record<string, string> = {
+  "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp", "image/heic": ".heic",
+  "application/pdf": ".pdf", "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
+  "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/ogg": ".ogg", "audio/webm": ".webm", "audio/aac": ".aac",
+  "text/plain": ".txt", "text/csv": ".csv", "text/markdown": ".md", "application/json": ".json", "application/zip": ".zip",
+};
+const MIME_BY_EXT: Record<string, string> = Object.fromEntries(Object.entries(EXT).map(([m, e]) => [e, m]));
+MIME_BY_EXT[".jpeg"] = "image/jpeg"; MIME_BY_EXT[".htm"] = "text/html"; MIME_BY_EXT[".html"] = "text/html";
+
+function safeName(name: string, mime?: string): string {
+  let n = path.basename(name || "").replace(/[^\w.\- ]+/g, "_").replace(/^\.+/, "").trim().slice(0, 80);
+  if (!n) n = "file";
+  if (!path.extname(n) && mime && EXT[mime]) n += EXT[mime];
+  return n;
+}
+
+export type Saved = { path: string; contentType?: string; fileName: string; bytes: number };
+export type DownloadResult = { ok: true; saved: Saved } | { ok: false; reason: "too_large" | "failed"; name: string };
+
+export async function downloadAttachment(a: Attachment, maxBytes: number, signal?: AbortSignal): Promise<DownloadResult> {
+  const fallback = a.kind === "image" ? "image" : "file";
+  const name = safeName(a.name ?? fallback, a.mime);
+  if (a.bytes && a.bytes > maxBytes) return { ok: false, reason: "too_large", name };
+  try {
+    const signals = [AbortSignal.timeout(30000), ...(signal ? [signal] : [])];
+    const res = await fetch(a.url, { signal: AbortSignal.any(signals) });
+    if (!res.ok || !res.body) return { ok: false, reason: "failed", name };
+    if (Number(res.headers.get("content-length") || 0) > maxBytes) return { ok: false, reason: "too_large", name };
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of res.body as any) {
+      total += chunk.length;
+      if (total > maxBytes) return { ok: false, reason: "too_large", name };
+      chunks.push(Buffer.from(chunk));
+    }
+    const contentType = a.mime || res.headers.get("content-type")?.split(";")[0].trim() || undefined;
+    const fileName = safeName(a.name ?? fallback, contentType);
+    // Save into OpenClaw's own media store: it only lets the agent read inbound files from there.
+    const stored = await saveMediaBuffer(Buffer.concat(chunks), contentType, "inbound", maxBytes, fileName);
+    const file = stored.path;
+    return { ok: true, saved: { path: file, contentType: stored.contentType ?? contentType, fileName, bytes: total } };
+  } catch {
+    return { ok: false, reason: "failed", name };
+  }
+}
+
+export function readLocalFile(p: string): { data: string; filename: string; mime?: string } {
+  const st = fs.statSync(p);
+  if (!st.isFile()) throw new Error(`${p} is not a file`);
+  if (st.size > MAX_OUT_BYTES) throw new Error(`File is ${(st.size / 1048576).toFixed(1)} MB; BlueChatBox accepts up to 10 MB per file`);
+  return { data: fs.readFileSync(p).toString("base64"), filename: path.basename(p), mime: MIME_BY_EXT[path.extname(p).toLowerCase()] };
+}

@@ -1,5 +1,6 @@
 import { createChatChannelPlugin, createChannelPluginBase } from "openclaw/plugin-sdk/channel-core";
-import { dispatchInboundDirectDm } from "openclaw/plugin-sdk/channel-inbound";
+import { dispatchInboundDirectDm, buildChannelInboundEventContext, toInboundMediaFacts } from "openclaw/plugin-sdk/channel-inbound";
+import { parseAttachments, downloadAttachment, readLocalFile, DEFAULT_MAX_IN_MB } from "./media.js";
 import { BcbClient, loadCreds, saveCreds } from "./client.js";
 const ID = "bluechatbox";
 function section(cfg) {
@@ -9,6 +10,27 @@ function extractMessages(r) {
   if (Array.isArray(r)) return r;
   if (Array.isArray(r?.messages)) return r.messages;
   return [];
+}
+async function sendWithReply(c, chatId, content, replyTo, signal) {
+  try {
+    return await c.call("send_message", { chat_id: chatId, content, ...replyTo ? { reply_to: replyTo } : {} }, signal);
+  } catch (e) {
+    if (replyTo && /isn't in this chat|not in this chat|reply/i.test(String(e?.message ?? e))) {
+      return await c.call("send_message", { chat_id: chatId, content }, signal);
+    }
+    throw e;
+  }
+}
+async function sendOneFile(c, chatId, src, caption) {
+  if (/^https?:/i.test(src)) {
+    return await c.call("send_file", { chat_id: chatId, url: src, ...caption ? { caption } : {} });
+  }
+  const f = readLocalFile(src.replace(/^file:\/\//, ""));
+  return await c.call("send_file", { chat_id: chatId, data_base64: f.data, filename: f.filename, ...f.mime ? { mime_type: f.mime } : {}, ...caption ? { caption } : {} });
+}
+function payloadMedia(out) {
+  const list = [...Array.isArray(out?.mediaUrls) ? out.mediaUrls : [], ...out?.mediaUrl ? [out.mediaUrl] : []];
+  return [...new Set(list.filter((u) => typeof u === "string" && u))];
 }
 const basePlugin = createChatChannelPlugin({
   base: createChannelPluginBase({
@@ -31,18 +53,17 @@ const basePlugin = createChatChannelPlugin({
         const creds = loadCreds();
         if (!creds?.ownerChatId) throw new Error("BlueChatBox is not connected yet. Run: openclaw bluechatbox connect");
         const c = new BcbClient(creds);
-        const r = await c.call("send_message", { chat_id: creds.ownerChatId, content: params.text, ...params.replyToId ? { reply_to: params.replyToId } : {} });
+        const r = await sendWithReply(c, creds.ownerChatId, params.text, params.replyToId);
         return { messageId: String(r?.message?.id ?? r?.id ?? Date.now()) };
-      }
-    },
-    base: {
+      },
       sendMedia: async (params) => {
         const creds = loadCreds();
         if (!creds?.ownerChatId) throw new Error("BlueChatBox is not connected yet");
         const c = new BcbClient(creds);
-        const url = params.mediaUrl ?? params.url;
-        if (url && /^https?:/.test(url)) await c.call("send_file", { chat_id: creds.ownerChatId, url, caption: params.text });
-        else throw new Error("BlueChatBox v0.1 can send media only from public URLs");
+        const src = params.filePath ?? params.mediaPath ?? params.path ?? params.mediaUrl ?? params.url;
+        if (!src) throw new Error("BlueChatBox sendMedia got no file or URL");
+        const r = await sendOneFile(c, creds.ownerChatId, String(src), params.text || params.caption || void 0);
+        return { messageId: String(r?.message?.id ?? r?.id ?? Date.now()) };
       }
     }
   }
@@ -50,6 +71,19 @@ const basePlugin = createChatChannelPlugin({
 const bluechatboxPlugin = {
   ...basePlugin,
   meta: { ...basePlugin.meta, label: "BlueChatBox", selectionLabel: "BlueChatBox", docsPath: "/channels/bluechatbox", blurb: "Chat with your OpenClaw agent from the BlueChatBox app on iPhone, Android, Mac and web." },
+  // BlueChatBox has exactly one chat per agent: the owner's. Any target the agent names means that chat.
+  messaging: {
+    inferTargetChatType: () => "direct",
+    targetResolver: {
+      hint: "BlueChatBox has one chat, with your owner. Send to the owner chat; any target name works.",
+      looksLikeId: () => true,
+      resolveTarget: async () => {
+        const c = loadCreds();
+        if (!c?.ownerChatId) return null;
+        return { to: c.ownerChatId, kind: "user", display: c.ownerName ?? "owner", source: "normalized" };
+      }
+    }
+  },
   gateway: {
     apiVersion: 2,
     startAccount: async (ctx) => {
@@ -58,6 +92,8 @@ const bluechatboxPlugin = {
       const client = new BcbClient(creds);
       const signal = ctx.abortSignal;
       const seen = /* @__PURE__ */ new Set();
+      const cfgMb = Number(ctx.cfg?.agents?.defaults?.mediaMaxMb);
+      const maxIn = (cfgMb > 0 ? cfgMb : DEFAULT_MAX_IN_MB) * 1024 * 1024;
       let after = {};
       let backoff = 1e3;
       ctx.log?.info?.(`bluechatbox: listening as ${creds.agentName}`);
@@ -91,11 +127,28 @@ const bluechatboxPlugin = {
               seen.add(id);
               if (seen.size > 2e3) seen.clear();
               if (m.chat_id !== creds.ownerChatId) continue;
-              if (creds.ownerUserId && m.user_id && String(m.user_id) !== creds.ownerUserId) continue;
-              if (m.is_mine || m.from_self) continue;
-              const text = String(m.content ?? m.text ?? "");
-              if (!text.trim()) continue;
-              const owner = String(m.user_id ?? m.sender_id ?? "owner");
+              const sid = String(m.sender?.user_id ?? m.user_id ?? m.sender_id ?? "");
+              if (creds.ownerUserId && sid && sid !== creds.ownerUserId) continue;
+              if (!sid && creds.ownerUserId) continue;
+              if (m.sender?.is_agent || m.is_mine || m.from_self) continue;
+              const raw = String(m.content ?? m.text ?? "");
+              const { text, items } = parseAttachments(raw);
+              if (!text && items.length === 0) continue;
+              const inputs = [];
+              const problems = [];
+              for (const a of items) {
+                const r2 = await downloadAttachment(a, maxIn, signal);
+                if (r2.ok) inputs.push({ path: r2.saved.path, contentType: r2.saved.contentType, fileName: r2.saved.fileName, width: a.width, height: a.height, messageId: String(m.id ?? "") || void 0 });
+                else problems.push(r2.reason === "too_large" ? `${r2.name} is over ${Math.round(maxIn / 1048576)} MB` : `${r2.name} could not be downloaded`);
+              }
+              if (problems.length) {
+                try {
+                  await client.call("send_message", { chat_id: creds.ownerChatId, content: `I couldn't open: ${problems.join("; ")}.`, reply_to: id });
+                } catch {
+                }
+              }
+              if (!text && inputs.length === 0) continue;
+              const owner = sid || "owner";
               try {
                 await client.call("set_typing", { chat_id: creds.ownerChatId, typing: true }, signal);
               } catch {
@@ -114,12 +167,26 @@ const bluechatboxPlugin = {
                 rawBody: text,
                 bodyForAgent: text,
                 messageId: id,
+                ...inputs.length ? { channelRuntime: { inbound: { buildContext: (p) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {},
                 commandAuthorized: true,
                 inboundAccessAuthorized: true,
                 assertAuthority: () => signal.throwIfAborted(),
                 deliver: async (out) => {
                   const t = out.text ?? "";
-                  if (t.trim()) await client.call("send_message", { chat_id: creds.ownerChatId, content: t, reply_to: id });
+                  const files = payloadMedia(out);
+                  if (files.length === 0) {
+                    if (t.trim()) await sendWithReply(client, creds.ownerChatId, t, id);
+                    return;
+                  }
+                  const failed = [];
+                  for (let i = 0; i < files.length; i++) {
+                    try {
+                      await sendOneFile(client, creds.ownerChatId, files[i], i === 0 && t.trim() ? t : void 0);
+                    } catch (e) {
+                      failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`);
+                    }
+                  }
+                  if (failed.length) await sendWithReply(client, creds.ownerChatId, `${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`, id);
                 },
                 onRecordError: (e) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
                 onDispatchError: (e) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`)
