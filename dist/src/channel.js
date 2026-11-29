@@ -149,48 +149,60 @@ const bluechatboxPlugin = {
               }
               if (!text && inputs.length === 0) continue;
               const owner = sid || "owner";
+              const setTyping = async (on) => {
+                try {
+                  await client.call("set_typing", { chat_id: creds.ownerChatId, typing: on }, signal);
+                } catch {
+                }
+              };
+              await setTyping(true);
+              const typingStarted = Date.now();
+              const typingTimer = setInterval(() => {
+                if (Date.now() - typingStarted < 18e4) void setTyping(true);
+              }, 4e3);
               try {
-                await client.call("set_typing", { chat_id: creds.ownerChatId, typing: true }, signal);
-              } catch {
-              }
-              await dispatchInboundDirectDm({
-                channelIngress: "unsupported",
-                cfg: ctx.cfg,
-                channel: ID,
-                channelLabel: "BlueChatBox",
-                accountId: "default",
-                peer: { kind: "direct", id: owner },
-                senderId: owner,
-                senderAddress: `bluechatbox:${owner}`,
-                recipientAddress: `bluechatbox:${creds.agentName}`,
-                conversationLabel: "BlueChatBox owner chat",
-                rawBody: text,
-                bodyForAgent: text,
-                messageId: id,
-                ...inputs.length ? { channelRuntime: { inbound: { buildContext: (p) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {},
-                commandAuthorized: true,
-                inboundAccessAuthorized: true,
-                assertAuthority: () => signal.throwIfAborted(),
-                deliver: async (out) => {
-                  const t = out.text ?? "";
-                  const files = payloadMedia(out);
-                  if (files.length === 0) {
-                    if (t.trim()) await sendWithReply(client, creds.ownerChatId, t, id);
-                    return;
-                  }
-                  const failed = [];
-                  for (let i = 0; i < files.length; i++) {
-                    try {
-                      await sendOneFile(client, creds.ownerChatId, files[i], i === 0 && t.trim() ? t : void 0);
-                    } catch (e) {
-                      failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`);
+                await dispatchInboundDirectDm({
+                  channelIngress: "unsupported",
+                  cfg: ctx.cfg,
+                  channel: ID,
+                  channelLabel: "BlueChatBox",
+                  accountId: "default",
+                  peer: { kind: "direct", id: creds.ownerChatId },
+                  senderId: creds.ownerChatId,
+                  senderAddress: `bluechatbox:${creds.ownerChatId}`,
+                  recipientAddress: `bluechatbox:${creds.agentName}`,
+                  conversationLabel: "BlueChatBox owner chat",
+                  rawBody: text,
+                  bodyForAgent: text,
+                  messageId: id,
+                  ...inputs.length ? { channelRuntime: { inbound: { buildContext: (p) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {},
+                  commandAuthorized: true,
+                  inboundAccessAuthorized: true,
+                  assertAuthority: () => signal.throwIfAborted(),
+                  deliver: async (out) => {
+                    const t = out.text ?? "";
+                    const files = payloadMedia(out);
+                    if (files.length === 0) {
+                      if (t.trim()) await sendWithReply(client, creds.ownerChatId, t, id);
+                      return;
                     }
-                  }
-                  if (failed.length) await sendWithReply(client, creds.ownerChatId, `${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`, id);
-                },
-                onRecordError: (e) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
-                onDispatchError: (e) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`)
-              });
+                    const failed = [];
+                    for (let i = 0; i < files.length; i++) {
+                      try {
+                        await sendOneFile(client, creds.ownerChatId, files[i], i === 0 && t.trim() ? t : void 0);
+                      } catch (e) {
+                        failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`);
+                      }
+                    }
+                    if (failed.length) await sendWithReply(client, creds.ownerChatId, `${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`, id);
+                  },
+                  onRecordError: (e) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
+                  onDispatchError: (e) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`)
+                });
+              } finally {
+                clearInterval(typingTimer);
+                await setTyping(false);
+              }
             }
           } catch (e) {
             if (signal.aborted) break;

@@ -148,12 +148,17 @@ export const bluechatboxPlugin: any = {
               }
               if (!text && inputs.length === 0) continue;
               const owner = sid || "owner";
-              try { await client.call("set_typing", { chat_id: creds.ownerChatId, typing: true }, signal); } catch {}
+              // Show "typing…" for as long as the agent is working (refreshed, capped at 3 minutes).
+              const setTyping = async (on: boolean) => { try { await client.call("set_typing", { chat_id: creds.ownerChatId, typing: on }, signal); } catch {} };
+              await setTyping(true);
+              const typingStarted = Date.now();
+              const typingTimer = setInterval(() => { if (Date.now() - typingStarted < 180000) void setTyping(true); }, 4000);
+              try {
               await dispatchInboundDirectDm({
                 channelIngress: "unsupported",
                 cfg: ctx.cfg, channel: ID, channelLabel: "BlueChatBox", accountId: "default",
-                peer: { kind: "direct", id: owner }, senderId: owner,
-                senderAddress: `bluechatbox:${owner}`, recipientAddress: `bluechatbox:${creds.agentName}`,
+                peer: { kind: "direct", id: creds.ownerChatId }, senderId: creds.ownerChatId,
+                senderAddress: `bluechatbox:${creds.ownerChatId}`, recipientAddress: `bluechatbox:${creds.agentName}`,
                 conversationLabel: "BlueChatBox owner chat",
                 rawBody: text, bodyForAgent: text, messageId: id,
                 ...(inputs.length ? { channelRuntime: { inbound: { buildContext: (p: any) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {}),
@@ -173,6 +178,7 @@ export const bluechatboxPlugin: any = {
                 onRecordError: (e: any) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
                 onDispatchError: (e: any) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`),
               } as any);
+              } finally { clearInterval(typingTimer); await setTyping(false); }
             }
           } catch (e: any) {
             if (signal.aborted) break;
