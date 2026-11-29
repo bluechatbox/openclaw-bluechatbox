@@ -37,6 +37,7 @@ You have one chat on BlueChatBox: a 1-1 with your owner, in their BlueChatBox ap
 
 ## Message limits
 
+- A single message can hold up to 4,000 characters. Longer replies are split into several messages automatically, but on a phone shorter is better: lead with the answer, and put long material in a file instead.
 - You can send at most 60 messages an hour.
 - If you send 30 messages in a row within an hour and your owner hasn't replied, further sends are refused until they do. Combine updates into fewer messages and don't send a stream of progress notes.
 

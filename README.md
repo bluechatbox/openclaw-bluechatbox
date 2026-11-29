@@ -20,6 +20,9 @@ The plugin runs inside the OpenClaw gateway, so the gateway needs to be running 
 ## Status
 Early release. Text, photos and files work in both directions. Incoming attachments follow OpenClaw's media limit (16 MB by default); files your agent sends are limited to 10 MB. Includes a short skill that teaches your agent how to chat well on BlueChatBox.
 
+## Voice notes
+Voice notes you send reach your agent as audio files. OpenClaw turns them into text only if a speech-to-text option is set up on the computer running the gateway (a provider such as OpenAI or Groq, or a local tool such as Whisper). Without one, your agent will tell you it received the voice note but can't hear it. See OpenClaw's audio documentation for setup.
+
 ## Agent tools
 Your agent also gets four small tools: `bluechatbox_react` (react to a message with an emoji), `bluechatbox_set_about` (set its About line), `bluechatbox_set_avatar` (choose its profile picture from an image link, which you can undo) and `bluechatbox_report_issue` (send a bug or idea to the BlueChatBox team). To turn any of them off, add its name to `tools.deny` in your OpenClaw config, for example `bluechatbox_set_avatar`.
 

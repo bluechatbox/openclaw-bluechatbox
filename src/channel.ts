@@ -17,8 +17,26 @@ function extractMessages(r: any): any[] {
   return [];
 }
 
+// BlueChatBox accepts at most 4000 characters per message. Longer replies are split, at a paragraph,
+// line or space where possible, and sent in order.
+const MAX_MSG = 3900;
+export function splitText(text: string, max = MAX_MSG): string[] {
+  const out: string[] = [];
+  let rest = text.trim();
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf("\n\n", max);
+    if (cut < max * 0.5) cut = rest.lastIndexOf("\n", max);
+    if (cut < max * 0.5) cut = rest.lastIndexOf(" ", max);
+    if (cut < max * 0.5) cut = max;
+    out.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
 // send_message with reply_to; if BlueChatBox says the replied-to message isn't in this chat, send it plain.
-async function sendWithReply(c: BcbClient, chatId: string, content: string, replyTo?: string, signal?: AbortSignal) {
+async function sendOne(c: BcbClient, chatId: string, content: string, replyTo?: string, signal?: AbortSignal) {
   try {
     return await c.call("send_message", { chat_id: chatId, content, ...(replyTo ? { reply_to: replyTo } : {}) }, signal);
   } catch (e: any) {
@@ -28,9 +46,20 @@ async function sendWithReply(c: BcbClient, chatId: string, content: string, repl
     throw e;
   }
 }
+async function sendWithReply(c: BcbClient, chatId: string, content: string, replyTo?: string, signal?: AbortSignal) {
+  const parts = splitText(content);
+  let last: any;
+  for (let i = 0; i < parts.length; i++) last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : undefined, signal);
+  return last;
+}
 
 // Send one file (public https URL, or a local path) to the owner chat, with an optional caption.
 async function sendOneFile(c: BcbClient, chatId: string, src: string, caption?: string) {
+  if (caption && caption.length > MAX_MSG) {   // too long for a caption: send the file, then the text
+    const r = await sendOneFile(c, chatId, src);
+    await sendWithReply(c, chatId, caption);
+    return r;
+  }
   if (/^https?:/i.test(src)) {
     return await c.call("send_file", { chat_id: chatId, url: src, ...(caption ? { caption } : {}) });
   }

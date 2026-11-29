@@ -12,7 +12,22 @@ function extractMessages(r) {
   if (Array.isArray(r?.messages)) return r.messages;
   return [];
 }
-async function sendWithReply(c, chatId, content, replyTo, signal) {
+const MAX_MSG = 3900;
+function splitText(text, max = MAX_MSG) {
+  const out = [];
+  let rest = text.trim();
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf("\n\n", max);
+    if (cut < max * 0.5) cut = rest.lastIndexOf("\n", max);
+    if (cut < max * 0.5) cut = rest.lastIndexOf(" ", max);
+    if (cut < max * 0.5) cut = max;
+    out.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+async function sendOne(c, chatId, content, replyTo, signal) {
   try {
     return await c.call("send_message", { chat_id: chatId, content, ...replyTo ? { reply_to: replyTo } : {} }, signal);
   } catch (e) {
@@ -22,7 +37,18 @@ async function sendWithReply(c, chatId, content, replyTo, signal) {
     throw e;
   }
 }
+async function sendWithReply(c, chatId, content, replyTo, signal) {
+  const parts = splitText(content);
+  let last;
+  for (let i = 0; i < parts.length; i++) last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : void 0, signal);
+  return last;
+}
 async function sendOneFile(c, chatId, src, caption) {
+  if (caption && caption.length > MAX_MSG) {
+    const r = await sendOneFile(c, chatId, src);
+    await sendWithReply(c, chatId, caption);
+    return r;
+  }
   if (/^https?:/i.test(src)) {
     return await c.call("send_file", { chat_id: chatId, url: src, ...caption ? { caption } : {} });
   }
@@ -234,5 +260,6 @@ const bluechatboxPlugin = {
   }
 };
 export {
-  bluechatboxPlugin
+  bluechatboxPlugin,
+  splitText
 };
