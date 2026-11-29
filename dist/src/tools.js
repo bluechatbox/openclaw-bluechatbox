@@ -1,5 +1,4 @@
 import { BcbClient, loadCreds } from "./client.js";
-import { readLocalFile } from "./media.js";
 const lastInbound = {};
 function client() {
   const c = loadCreds();
@@ -44,19 +43,22 @@ function registerBluechatboxTools(api) {
   });
   api.registerTool({
     name: "bluechatbox_set_avatar",
-    description: "Choose your own BlueChatBox profile picture from a public https image URL or a local image file (png, jpeg, webp or gif, up to 3 MB, square works best). Your owner is told and can undo it. At most 3 changes a day. Only do this when your owner asks.",
+    description: "Choose your own BlueChatBox profile picture from a public https image URL (png, jpeg, webp or gif, up to 3 MB, square works best). BlueChatBox downloads and checks the image itself. Your owner is told and can undo it. At most 3 changes a day. Only do this when your owner asks.",
     parameters: {
       type: "object",
       additionalProperties: false,
-      properties: {
-        url: { type: "string", description: "Public https URL of the image." },
-        path: { type: "string", description: "Path to a local image file." }
-      }
+      required: ["url"],
+      properties: { url: { type: "string", description: "Public https URL of the image." } }
     },
     async execute(_id, p) {
-      if (!p.url && !p.path) throw new Error("Give a url or a path.");
-      if (p.url) await client().call("set_avatar", { url: p.url });
-      else await client().call("set_avatar", { data_base64: readLocalFile(String(p.path).replace(/^file:\/\//, "")).data });
+      let u;
+      try {
+        u = new URL(String(p.url));
+      } catch {
+        throw new Error("Give a public https image URL.");
+      }
+      if (u.protocol !== "https:") throw new Error("The image URL must start with https://");
+      await client().call("set_avatar", { url: u.toString() });
       return ok("Profile picture updated. Your owner has been told and can undo it.");
     }
   });

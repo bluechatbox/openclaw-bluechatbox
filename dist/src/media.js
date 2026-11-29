@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
 import { loadCreds, DEFAULT_BASE } from "./client.js";
@@ -102,7 +103,20 @@ async function downloadAttachment(a, maxBytes, signal) {
     return { ok: false, reason: "failed", name };
   }
 }
+function ownStateDir() {
+  return path.join(process.env.OPENCLAW_STATE_DIR ?? path.join(os.homedir(), ".openclaw"), "bluechatbox");
+}
 function readLocalFile(p) {
+  const real = fs.realpathSync(p);
+  const own = (() => {
+    try {
+      return fs.realpathSync(ownStateDir());
+    } catch {
+      return ownStateDir();
+    }
+  })();
+  if (real === own || real.startsWith(own + path.sep)) throw new Error("That file can't be sent.");
+  p = real;
   const st = fs.statSync(p);
   if (!st.isFile()) throw new Error(`${p} is not a file`);
   if (st.size > MAX_OUT_BYTES) throw new Error(`File is ${(st.size / 1048576).toFixed(1)} MB; BlueChatBox accepts up to 10 MB per file`);

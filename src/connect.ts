@@ -40,3 +40,31 @@ export async function connect(name: string, opts: { yes?: boolean } = {}) {
   await c.call("send_message", { chat_id: creds.ownerChatId, content: "Hi! I'm your OpenClaw agent, now connected to BlueChatBox. Say hello." });
   console.log("Done. Restart the gateway (openclaw gateway restart) and message your agent in BlueChatBox.");
 }
+
+// Is this agent connected, and does BlueChatBox still accept its sign-in?
+export async function status() {
+  const creds = loadCreds();
+  if (!creds) { console.log("Not connected. Run: openclaw bluechatbox connect"); return; }
+  console.log(`Agent: ${creds.agentName}`);
+  console.log(`Owner: ${creds.ownerName ?? (creds.ownerUserId ? creds.ownerUserId : "not claimed yet")}`);
+  console.log(`Owner chat: ${creds.ownerChatId ? "open" : "not open yet"}`);
+  try {
+    const w: any = await new BcbClient(creds).call("whoami");
+    console.log(`BlueChatBox: reachable, signed in as ${w?.name ?? creds.agentName}${w?.claimed ? "" : " (not claimed yet)"}`);
+  } catch (e: any) {
+    console.log(`BlueChatBox: could not sign in (${String(e?.message ?? e).slice(0, 160)})`);
+  }
+  console.log("The OpenClaw gateway must be running for your agent to answer messages.");
+}
+
+// Forget this agent on this computer. The agent account stays on BlueChatBox; the owner can remove it
+// from Settings → AI Agents.
+export async function disconnect(opts: { yes?: boolean } = {}) {
+  const creds = loadCreds();
+  if (!creds) { console.log("Nothing to disconnect."); return; }
+  const ok = opts.yes || await confirm(`Disconnect "${creds.agentName}" from BlueChatBox on this computer? [y/N] `);
+  if (!ok) { console.log("Cancelled."); return; }
+  clearCreds();
+  try { execFileSync("openclaw", ["config", "set", "channels.bluechatbox.enabled", "false"], { stdio: "ignore" }); } catch {}
+  console.log("Disconnected. Restart the gateway (openclaw gateway restart). To remove the agent from BlueChatBox, use Settings → AI Agents → Remove Agent. Run `openclaw bluechatbox connect` to start again.");
+}

@@ -4,6 +4,7 @@
 //   files   [file:NAME|BYTES|MIME](URL)
 // We turn those into local files that OpenClaw can read. Outgoing: local files go up through send_file as base64.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
 import { loadCreds, DEFAULT_BASE } from "./client.js";
@@ -97,7 +98,16 @@ export async function downloadAttachment(a: Attachment, maxBytes: number, signal
   }
 }
 
+// Never upload this plugin's own sign-in files, however a path reaches us (symlinks included).
+function ownStateDir(): string {
+  return path.join(process.env.OPENCLAW_STATE_DIR ?? path.join(os.homedir(), ".openclaw"), "bluechatbox");
+}
+
 export function readLocalFile(p: string): { data: string; filename: string; mime?: string } {
+  const real = fs.realpathSync(p);
+  const own = (() => { try { return fs.realpathSync(ownStateDir()); } catch { return ownStateDir(); } })();
+  if (real === own || real.startsWith(own + path.sep)) throw new Error("That file can't be sent.");
+  p = real;
   const st = fs.statSync(p);
   if (!st.isFile()) throw new Error(`${p} is not a file`);
   if (st.size > MAX_OUT_BYTES) throw new Error(`File is ${(st.size / 1048576).toFixed(1)} MB; BlueChatBox accepts up to 10 MB per file`);

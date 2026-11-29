@@ -151,6 +151,21 @@ const bluechatboxPlugin = {
               }
               if (!text && inputs.length === 0) continue;
               const owner = sid || "owner";
+              let quote = "";
+              const replyId = m.reply_to ?? m.reply_to_id ?? m.payload?.reply_to;
+              if (replyId) {
+                try {
+                  const rr = await client.call("read_messages", { chat_id: creds.ownerChatId, limit: 100 }, signal);
+                  const found = extractMessages(rr).find((x) => String(x.id) === String(replyId));
+                  if (found) {
+                    const body = parseAttachments(String(found.content ?? "")).text.replace(/\s+/g, " ").trim();
+                    const what = body ? body.length > 300 ? body.slice(0, 300) + "\u2026" : body : "a photo or file";
+                    quote = `[Replying to ${found.author ?? "an earlier message"}: "${what}"]
+`;
+                  }
+                } catch {
+                }
+              }
               const setTyping = async (on) => {
                 try {
                   await client.call("set_typing", { chat_id: creds.ownerChatId, typing: on }, signal);
@@ -175,7 +190,7 @@ const bluechatboxPlugin = {
                   recipientAddress: `bluechatbox:${creds.agentName}`,
                   conversationLabel: "BlueChatBox owner chat",
                   rawBody: text,
-                  bodyForAgent: text,
+                  bodyForAgent: quote + text,
                   messageId: id,
                   ...inputs.length ? { channelRuntime: { inbound: { buildContext: (p) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {},
                   commandAuthorized: true,

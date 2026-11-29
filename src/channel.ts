@@ -150,6 +150,20 @@ export const bluechatboxPlugin: any = {
               }
               if (!text && inputs.length === 0) continue;
               const owner = sid || "owner";
+              // When your owner replies to a message, tell the agent which one (BlueChatBox sends only its id).
+              let quote = "";
+              const replyId = m.reply_to ?? m.reply_to_id ?? m.payload?.reply_to;
+              if (replyId) {
+                try {
+                  const rr: any = await client.call("read_messages", { chat_id: creds.ownerChatId, limit: 100 }, signal);
+                  const found = extractMessages(rr).find((x: any) => String(x.id) === String(replyId));
+                  if (found) {
+                    const body = parseAttachments(String(found.content ?? "")).text.replace(/\s+/g, " ").trim();
+                    const what = body ? (body.length > 300 ? body.slice(0, 300) + "…" : body) : "a photo or file";
+                    quote = `[Replying to ${found.author ?? "an earlier message"}: "${what}"]\n`;
+                  }
+                } catch {}
+              }
               // Show "typing…" for as long as the agent is working (refreshed, capped at 3 minutes).
               const setTyping = async (on: boolean) => { try { await client.call("set_typing", { chat_id: creds.ownerChatId, typing: on }, signal); } catch {} };
               await setTyping(true);
@@ -162,7 +176,7 @@ export const bluechatboxPlugin: any = {
                 peer: { kind: "direct", id: creds.ownerChatId }, senderId: creds.ownerChatId,
                 senderAddress: `bluechatbox:${creds.ownerChatId}`, recipientAddress: `bluechatbox:${creds.agentName}`,
                 conversationLabel: "BlueChatBox owner chat",
-                rawBody: text, bodyForAgent: text, messageId: id,
+                rawBody: text, bodyForAgent: quote + text, messageId: id,
                 ...(inputs.length ? { channelRuntime: { inbound: { buildContext: (p: any) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {}),
                 commandAuthorized: true, inboundAccessAuthorized: true,
                 assertAuthority: () => signal.throwIfAborted(),
