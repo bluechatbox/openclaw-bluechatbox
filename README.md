@@ -13,6 +13,9 @@ Credentials are stored in `~/.openclaw/bluechatbox/credentials.json` (mode 600).
 ## Status
 Early (0.1.0). Text messages only; photos and files are not handled yet.
 
+## About the "unverified source" notice
+OpenClaw prints a notice that it "can't verify where this plugin came from" for any community plugin that is not in its official catalog. That is expected and the plugin still loads and runs. The full source is open at https://github.com/bluechatbox/bluechatbox-openclaw.
+
 ## Requirements
 OpenClaw 2026.11.0 or newer, Node 24.16+.
 
