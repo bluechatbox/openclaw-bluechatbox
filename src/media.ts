@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
+import { loadCreds, DEFAULT_BASE } from "./client.js";
 
 export const DEFAULT_MAX_IN_MB = 16;            // OpenClaw's own shared media limit is 16 MB by default (agents.defaults.mediaMaxMb)
 export const MAX_OUT_BYTES = 10 * 1024 * 1024;  // BlueChatBox send_file data_base64 cap
@@ -53,13 +54,29 @@ function safeName(name: string, mime?: string): string {
 export type Saved = { path: string; contentType?: string; fileName: string; bytes: number };
 export type DownloadResult = { ok: true; saved: Saved } | { ok: false; reason: "too_large" | "failed"; name: string };
 
+// Only download from BlueChatBox's own storage: https, a BlueChatBox or Supabase storage host, never an
+// IP address or a local name, and no redirects. A link in a message can't make the gateway call anything else.
+export function isAllowedAttachmentUrl(raw: string): boolean {
+  let u: URL;
+  try { u = new URL(raw); } catch { return false; }
+  if (u.protocol !== "https:" || u.username || u.password || (u.port && u.port !== "443")) return false;
+  const host = u.hostname.toLowerCase();
+  if (!host.includes(".") || /^[\d.]+$/.test(host) || host.includes(":") || host.startsWith("[")) return false;
+  let base = "";
+  try { base = new URL(loadCreds()?.baseUrl ?? DEFAULT_BASE).hostname.toLowerCase(); } catch {}
+  const isBcb = host === "bluechatbox.com" || host.endsWith(".bluechatbox.com") || (!!base && host === base);
+  const isStorage = host.endsWith(".supabase.co") && u.pathname.startsWith("/storage/v1/");
+  return isBcb || isStorage;
+}
+
 export async function downloadAttachment(a: Attachment, maxBytes: number, signal?: AbortSignal): Promise<DownloadResult> {
   const fallback = a.kind === "image" ? "image" : "file";
   const name = safeName(a.name ?? fallback, a.mime);
   if (a.bytes && a.bytes > maxBytes) return { ok: false, reason: "too_large", name };
+  if (!isAllowedAttachmentUrl(a.url)) return { ok: false, reason: "failed", name };
   try {
     const signals = [AbortSignal.timeout(30000), ...(signal ? [signal] : [])];
-    const res = await fetch(a.url, { signal: AbortSignal.any(signals) });
+    const res = await fetch(a.url, { signal: AbortSignal.any(signals), redirect: "error" });
     if (!res.ok || !res.body) return { ok: false, reason: "failed", name };
     if (Number(res.headers.get("content-length") || 0) > maxBytes) return { ok: false, reason: "too_large", name };
     const chunks: Buffer[] = [];

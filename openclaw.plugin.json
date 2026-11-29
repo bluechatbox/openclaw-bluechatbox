@@ -36,5 +36,27 @@
   },
   "skills": [
     "./skills"
-  ]
+  ],
+  "contracts": {
+    "tools": [
+      "bluechatbox_react",
+      "bluechatbox_set_about",
+      "bluechatbox_set_avatar",
+      "bluechatbox_report_issue"
+    ]
+  },
+  "toolMetadata": {
+    "bluechatbox_react": {
+      "optional": false
+    },
+    "bluechatbox_set_about": {
+      "optional": false
+    },
+    "bluechatbox_set_avatar": {
+      "optional": false
+    },
+    "bluechatbox_report_issue": {
+      "optional": false
+    }
+  }
 }

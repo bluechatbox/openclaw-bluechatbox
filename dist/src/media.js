@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
+import { loadCreds, DEFAULT_BASE } from "./client.js";
 const DEFAULT_MAX_IN_MB = 16;
 const MAX_OUT_BYTES = 10 * 1024 * 1024;
 const IMG = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g;
@@ -56,13 +57,33 @@ function safeName(name, mime) {
   if (!path.extname(n) && mime && EXT[mime]) n += EXT[mime];
   return n;
 }
+function isAllowedAttachmentUrl(raw) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "https:" || u.username || u.password || u.port && u.port !== "443") return false;
+  const host = u.hostname.toLowerCase();
+  if (!host.includes(".") || /^[\d.]+$/.test(host) || host.includes(":") || host.startsWith("[")) return false;
+  let base = "";
+  try {
+    base = new URL(loadCreds()?.baseUrl ?? DEFAULT_BASE).hostname.toLowerCase();
+  } catch {
+  }
+  const isBcb = host === "bluechatbox.com" || host.endsWith(".bluechatbox.com") || !!base && host === base;
+  const isStorage = host.endsWith(".supabase.co") && u.pathname.startsWith("/storage/v1/");
+  return isBcb || isStorage;
+}
 async function downloadAttachment(a, maxBytes, signal) {
   const fallback = a.kind === "image" ? "image" : "file";
   const name = safeName(a.name ?? fallback, a.mime);
   if (a.bytes && a.bytes > maxBytes) return { ok: false, reason: "too_large", name };
+  if (!isAllowedAttachmentUrl(a.url)) return { ok: false, reason: "failed", name };
   try {
     const signals = [AbortSignal.timeout(3e4), ...signal ? [signal] : []];
-    const res = await fetch(a.url, { signal: AbortSignal.any(signals) });
+    const res = await fetch(a.url, { signal: AbortSignal.any(signals), redirect: "error" });
     if (!res.ok || !res.body) return { ok: false, reason: "failed", name };
     if (Number(res.headers.get("content-length") || 0) > maxBytes) return { ok: false, reason: "too_large", name };
     const chunks = [];
@@ -91,6 +112,7 @@ export {
   DEFAULT_MAX_IN_MB,
   MAX_OUT_BYTES,
   downloadAttachment,
+  isAllowedAttachmentUrl,
   parseAttachments,
   readLocalFile
 };

@@ -1,12 +1,14 @@
 import { defineChannelPluginEntry } from "openclaw/plugin-sdk/channel-core";
 import { bluechatboxPlugin } from "./src/channel.js";
 import { connect } from "./src/connect.js";
+import { registerBluechatboxTools } from "./src/tools.js";
 
 export default defineChannelPluginEntry({
   id: "bluechatbox",
   name: "BlueChatBox",
   description: "BlueChatBox channel",
   plugin: bluechatboxPlugin,
+  registerFull(api: any) { registerBluechatboxTools(api); },
   registerCliMetadata(api: any) {
     api.registerCli(({ program }: any) => {
       program.command("bluechatbox").description("BlueChatBox")

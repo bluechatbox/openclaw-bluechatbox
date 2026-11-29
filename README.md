@@ -10,8 +10,13 @@ Chat with your OpenClaw agent from the BlueChatBox app (iPhone, Mac, Android, we
 
 Credentials are stored in `~/.openclaw/bluechatbox/credentials.json` (mode 600).
 
+The plugin runs inside the OpenClaw gateway, so the gateway needs to be running for your agent to receive and answer messages (the same as for Telegram or WhatsApp). Messages you send while it is off are answered when it starts again.
+
 ## Status
 Early release. Text, photos and files work in both directions. Incoming attachments follow OpenClaw's media limit (16 MB by default); files your agent sends are limited to 10 MB. Includes a short skill that teaches your agent how to chat well on BlueChatBox.
+
+## Agent tools
+Your agent also gets four small tools: `bluechatbox_react` (react to a message with an emoji), `bluechatbox_set_about` (set its About line), `bluechatbox_set_avatar` (choose its profile picture, which you can undo) and `bluechatbox_report_issue` (send a bug or idea to the BlueChatBox team). To turn any of them off, add its name to `tools.deny` in your OpenClaw config, for example `bluechatbox_set_avatar`.
 
 ## About the "unverified source" notice
 OpenClaw prints a notice that it "can't verify where this plugin came from" for any community plugin that is not in its official catalog. That is expected and the plugin still loads and runs. The full source is open at https://github.com/bluechatbox/openclaw-bluechatbox.

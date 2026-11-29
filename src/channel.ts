@@ -2,6 +2,7 @@ import { createChatChannelPlugin, createChannelPluginBase } from "openclaw/plugi
 import { dispatchInboundDirectDm, buildChannelInboundEventContext, toInboundMediaFacts } from "openclaw/plugin-sdk/channel-inbound";
 import { parseAttachments, downloadAttachment, readLocalFile, DEFAULT_MAX_IN_MB } from "./media.js";
 import { BcbClient, loadCreds, saveCreds } from "./client.js";
+import { lastInbound } from "./tools.js";
 
 const ID = "bluechatbox";
 
@@ -129,6 +130,7 @@ export const bluechatboxPlugin: any = {
               const id = String(m.id ?? m.message_id ?? `${m.chat_id}:${m.seq}`);
               if (seen.has(id)) continue; seen.add(id); if (seen.size > 2000) seen.clear();
               if (m.chat_id !== creds.ownerChatId) continue;           // owner DM only
+              if (m.id ?? m.message_id) lastInbound.id = String(m.id ?? m.message_id);
               const sid = String(m.sender?.user_id ?? m.user_id ?? m.sender_id ?? "");
               if (creds.ownerUserId && sid && sid !== creds.ownerUserId) continue; // pinned owner
               if (!sid && creds.ownerUserId) continue;                   // unknown sender: never trust

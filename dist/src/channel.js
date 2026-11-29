@@ -2,6 +2,7 @@ import { createChatChannelPlugin, createChannelPluginBase } from "openclaw/plugi
 import { dispatchInboundDirectDm, buildChannelInboundEventContext, toInboundMediaFacts } from "openclaw/plugin-sdk/channel-inbound";
 import { parseAttachments, downloadAttachment, readLocalFile, DEFAULT_MAX_IN_MB } from "./media.js";
 import { BcbClient, loadCreds, saveCreds } from "./client.js";
+import { lastInbound } from "./tools.js";
 const ID = "bluechatbox";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
@@ -127,6 +128,7 @@ const bluechatboxPlugin = {
               seen.add(id);
               if (seen.size > 2e3) seen.clear();
               if (m.chat_id !== creds.ownerChatId) continue;
+              if (m.id ?? m.message_id) lastInbound.id = String(m.id ?? m.message_id);
               const sid = String(m.sender?.user_id ?? m.user_id ?? m.sender_id ?? "");
               if (creds.ownerUserId && sid && sid !== creds.ownerUserId) continue;
               if (!sid && creds.ownerUserId) continue;
