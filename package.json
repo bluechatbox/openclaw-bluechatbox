@@ -4,16 +4,37 @@
   "description": "Chat with your OpenClaw agent in BlueChatBox",
   "type": "module",
   "license": "MIT",
-  "peerDependencies": { "openclaw": ">=2026.11.0" },
+  "peerDependencies": {
+    "openclaw": ">=2026.11.0"
+  },
   "openclaw": {
-    "extensions": ["./index.ts"],
-    "setupEntry": "./setup-entry.ts",
+    "extensions": [
+      "./dist/index.js"
+    ],
+    "setupEntry": "./dist/setup-entry.js",
     "channel": {
       "id": "bluechatbox",
       "label": "BlueChatBox",
       "blurb": "Chat with your OpenClaw agent from the BlueChatBox app on iPhone, Android, Mac and web."
     },
-    "compat": { "pluginApi": ">=2026.11.0", "minGatewayVersion": "2026.11.0" },
-    "build": { "openclawVersion": "2026.11.11", "pluginSdkVersion": "2026.11.11" }
+    "compat": {
+      "pluginApi": ">=2026.11.0",
+      "minGatewayVersion": "2026.11.0"
+    },
+    "build": {
+      "openclawVersion": "2026.11.11",
+      "pluginSdkVersion": "2026.11.11"
+    }
+  },
+  "scripts": {
+    "build": "esbuild index.ts setup-entry.ts src/*.ts --outdir=dist --outbase=. --format=esm --platform=node --target=node24"
+  },
+  "files": [
+    "dist",
+    "openclaw.plugin.json",
+    "README.md"
+  ],
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

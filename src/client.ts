@@ -6,6 +6,7 @@ import path from "node:path";
 export const DEFAULT_BASE = "https://bluechatbox.com";
 
 export type Creds = {
+  cursors?: Record<string, number>;
   baseUrl: string;
   refreshToken: string;
   accessToken?: string;

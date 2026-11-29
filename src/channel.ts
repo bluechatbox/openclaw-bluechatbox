@@ -69,9 +69,12 @@ export const bluechatboxPlugin: any = {
       let backoff = 1000;
       ctx.log?.info?.(`bluechatbox: listening as ${creds.agentName}`);
       // First poll without cursor would replay history; prime cursors by reading once with timeout 0.
-      try {
+      if (creds.cursors && Object.keys(creds.cursors).length) {
+        after = { ...creds.cursors }; // resume where we left off; never re-answer handled messages
+      } else try {
         const prime = extractMessages(await client.call("wait_for_messages", { timeout_seconds: 0 }, signal));
         for (const m of prime) { after[m.chat_id] = Math.max(after[m.chat_id] ?? 0, m.seq ?? 0); }
+        creds.cursors = { ...after }; saveCreds(creds);
       } catch { /* ignore */ }
 
       (async () => {
@@ -80,7 +83,7 @@ export const bluechatboxPlugin: any = {
             const r = await client.call("wait_for_messages", { after_seq_by_chat: after, timeout_seconds: 25 }, signal);
             backoff = 1000;
             for (const m of extractMessages(r)) {
-              if (m.chat_id) after[m.chat_id] = Math.max(after[m.chat_id] ?? 0, m.seq ?? 0);
+              if (m.chat_id) { after[m.chat_id] = Math.max(after[m.chat_id] ?? 0, m.seq ?? 0); creds.cursors = { ...after }; try { saveCreds(creds); } catch {} }
               const id = String(m.id ?? m.message_id ?? `${m.chat_id}:${m.seq}`);
               if (seen.has(id)) continue; seen.add(id); if (seen.size > 2000) seen.clear();
               if (m.chat_id !== creds.ownerChatId) continue;           // owner DM only
