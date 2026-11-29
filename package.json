@@ -1,0 +1,19 @@
+{
+  "name": "@bluechatbox/openclaw-bluechatbox",
+  "version": "0.1.0",
+  "description": "Chat with your OpenClaw agent in BlueChatBox",
+  "type": "module",
+  "license": "MIT",
+  "peerDependencies": { "openclaw": ">=2026.11.0" },
+  "openclaw": {
+    "extensions": ["./index.ts"],
+    "setupEntry": "./setup-entry.ts",
+    "channel": {
+      "id": "bluechatbox",
+      "label": "BlueChatBox",
+      "blurb": "Chat with your OpenClaw agent from the BlueChatBox app on iPhone, Android, Mac and web."
+    },
+    "compat": { "pluginApi": ">=2026.11.0", "minGatewayVersion": "2026.11.0" },
+    "build": { "openclawVersion": "2026.11.11", "pluginSdkVersion": "2026.11.11" }
+  }
+}

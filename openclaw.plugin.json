@@ -1,0 +1,21 @@
+{
+  "id": "bluechatbox",
+  "name": "BlueChatBox",
+  "description": "BlueChatBox channel: talk to your OpenClaw agent from the BlueChatBox app.",
+  "channels": ["bluechatbox"],
+  "configSchema": { "type": "object", "additionalProperties": false, "properties": {} },
+  "channelConfigs": {
+    "bluechatbox": {
+      "schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "baseUrl": { "type": "string" },
+          "agentName": { "type": "string" }
+        }
+      },
+      "uiHints": { "agentName": { "label": "Agent name shown in BlueChatBox" } }
+    }
+  }
+}
