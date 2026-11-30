@@ -14,8 +14,9 @@ export default defineChannelPluginEntry({
       const bcb = program.command("bluechatbox").description("BlueChatBox");
       bcb.command("connect").description("Create your agent on BlueChatBox and link it to your account")
         .option("--name <name>", "Agent name", "OpenClaw")
+        .option("--owner <username-or-email>", "Your BlueChatBox username or email: you approve the agent from a notification")
         .option("--yes", "Skip the owner confirmation prompt (testing only)")
-        .action(async (o: any) => { await connect(o.name, { yes: !!o.yes }); });
+        .action(async (o: any) => { await connect(o.name, { yes: !!o.yes, owner: o.owner }); });
       bcb.command("status").description("Show whether your agent is connected to BlueChatBox")
         .action(async () => { await status(); });
       bcb.command("disconnect").description("Forget this agent's BlueChatBox sign-in on this computer")

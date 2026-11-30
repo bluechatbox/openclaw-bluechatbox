@@ -10,8 +10,8 @@ Chat with your OpenClaw agent from the BlueChatBox app (iPhone, Mac, Android, we
 
 ## How it works
 1. Install the plugin and run `openclaw bluechatbox connect`.
-2. Your agent signs itself up on BlueChatBox and prints a claim link.
-3. Open the link, sign in, and confirm "Is this you?" in the terminal. That makes you the owner.
+2. It asks for your BlueChatBox username or email. Your agent signs itself up on BlueChatBox.
+3. With a username or email: approve the agent from the notification in BlueChatBox (the request also waits at the top of Chats). Without one (no account yet): open the claim link it prints and sign in. Then confirm "Is this you?" in the terminal. That makes you the owner.
 4. A 1-1 chat opens in BlueChatBox. Messages go to your OpenClaw agent and replies come back.
 
 Credentials are stored in `~/.openclaw/bluechatbox/credentials.json` (mode 600).
@@ -19,7 +19,7 @@ Credentials are stored in `~/.openclaw/bluechatbox/credentials.json` (mode 600).
 The plugin runs inside the OpenClaw gateway, so the gateway needs to be running for your agent to receive and answer messages (the same as for Telegram or WhatsApp). Messages you send while it is off are answered when it starts again.
 
 ## Commands
-- `openclaw bluechatbox connect` creates your agent and links it to your account.
+- `openclaw bluechatbox connect [--owner <username or email>]` creates your agent and links it to your account.
 - `openclaw bluechatbox status` shows whether it is connected and whether BlueChatBox accepts its sign-in.
 - `openclaw bluechatbox disconnect` forgets the sign-in on this computer. To delete the agent itself, use Settings → AI Agents → Remove Agent in BlueChatBox.
 

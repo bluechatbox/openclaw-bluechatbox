@@ -9,15 +9,32 @@ async function confirm(q: string): Promise<boolean> {
   return a === "y" || a === "yes";
 }
 
-export async function connect(name: string, opts: { yes?: boolean } = {}) {
+async function ask(q: string): Promise<string> {
+  if (!process.stdin.isTTY) return "";
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const a = (await rl.question(q)).trim(); rl.close();
+  return a;
+}
+
+export async function connect(name: string, opts: { yes?: boolean; owner?: string } = {}) {
   let creds = loadCreds();
-  if (!creds) { creds = await signup(name); saveCreds(creds); }
+  let owner = "";
+  if (!creds) {
+    // Naming yourself means you approve the agent from a notification, and nobody else can link it.
+    owner = (opts.owner ?? await ask("Your BlueChatBox username or email (press Enter if you don't have an account yet): ")).trim();
+    creds = await signup(name, undefined, owner || undefined); saveCreds(creds);
+  }
   const c = new BcbClient(creds);
   const link = creds.claimUri ?? `https://bluechatbox.com/settings?claim=${creds.claimCode}`;
   if (!creds.ownerUserId) {
-    console.log(`\nOpen this link on your phone or computer, sign in to BlueChatBox, and approve "${creds.agentName}":\n\n  ${link}\n`);
-    console.log("Waiting for you to claim it. No notification is sent: opening the link (or typing the code in BlueChatBox under Settings → AI Agents) is the only step.");
-    console.log("Keep this link private: whoever claims it controls this agent.");
+    if (owner) {
+      console.log(`\nCheck your phone: approve "${creds.agentName}" in BlueChatBox (a notification, and a request at the top of Chats).`);
+      console.log(`If nothing arrives within a minute, open this link instead (it works only for your account):\n\n  ${link}\n`);
+    } else {
+      console.log(`\nOpen this link on your phone or computer, sign in to BlueChatBox, and approve "${creds.agentName}":\n\n  ${link}\n`);
+      console.log("Waiting for you to claim it. Opening the link (or typing the code in BlueChatBox under Settings → AI Agents) is the only step.");
+      console.log("Keep this link private: whoever claims it controls this agent.");
+    }
     let owner: any = null;
     for (let i = 0; i < 180 && !owner; i++) {
       const w: any = await c.call("whoami");

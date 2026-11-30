@@ -26,11 +26,13 @@ async function j(res) {
   if (!res.ok) throw new Error(`BlueChatBox ${res.status}: ${text.slice(0, 300)}`);
   return body;
 }
-async function signup(name, baseUrl = DEFAULT_BASE) {
+async function signup(name, baseUrl = DEFAULT_BASE, owner) {
   const b = await j(await fetch(`${baseUrl}/agent/identity`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ type: "anonymous", name })
+    // owner: the person's BlueChatBox username or email. If that account exists they get a request to
+    // approve in the app, and the link code works only for them (BlueChatBox backend §7.35.3).
+    body: JSON.stringify({ type: "anonymous", name, ...owner ? { owner } : {} })
   }));
   const t = b.credentials ?? b;
   if (!t.refresh_token || !t.access_token) throw new Error("Unexpected sign-up response from BlueChatBox");

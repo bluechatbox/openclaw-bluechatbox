@@ -8,38 +8,56 @@ async function confirm(q) {
   rl.close();
   return a === "y" || a === "yes";
 }
+async function ask(q) {
+  if (!process.stdin.isTTY) return "";
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const a = (await rl.question(q)).trim();
+  rl.close();
+  return a;
+}
 async function connect(name, opts = {}) {
   let creds = loadCreds();
+  let owner = "";
   if (!creds) {
-    creds = await signup(name);
+    owner = (opts.owner ?? await ask("Your BlueChatBox username or email (press Enter if you don't have an account yet): ")).trim();
+    creds = await signup(name, void 0, owner || void 0);
     saveCreds(creds);
   }
   const c = new BcbClient(creds);
   const link = creds.claimUri ?? `https://bluechatbox.com/settings?claim=${creds.claimCode}`;
   if (!creds.ownerUserId) {
-    console.log(`
+    if (owner2) {
+      console.log(`
+Check your phone: approve "${creds.agentName}" in BlueChatBox (a notification, and a request at the top of Chats).`);
+      console.log(`If nothing arrives within a minute, open this link instead (it works only for your account):
+
+  ${link}
+`);
+    } else {
+      console.log(`
 Open this link on your phone or computer, sign in to BlueChatBox, and approve "${creds.agentName}":
 
   ${link}
 `);
-    console.log("Waiting for you to claim it. No notification is sent: opening the link (or typing the code in BlueChatBox under Settings \u2192 AI Agents) is the only step.");
-    console.log("Keep this link private: whoever claims it controls this agent.");
-    let owner = null;
-    for (let i = 0; i < 180 && !owner; i++) {
+      console.log("Waiting for you to claim it. Opening the link (or typing the code in BlueChatBox under Settings \u2192 AI Agents) is the only step.");
+      console.log("Keep this link private: whoever claims it controls this agent.");
+    }
+    let owner2 = null;
+    for (let i = 0; i < 180 && !owner2; i++) {
       const w = await c.call("whoami");
-      if (w?.claimed && w?.owner?.user_id) owner = w.owner;
+      if (w?.claimed && w?.owner?.user_id) owner2 = w.owner;
       else await new Promise((r) => setTimeout(r, 5e3));
     }
-    if (!owner) throw new Error("Timed out waiting for claim. Run the command again.");
+    if (!owner2) throw new Error("Timed out waiting for claim. Run the command again.");
     const ok = opts.yes || await confirm(`
-Claimed by ${owner.name} (${owner.user_id}). Is this you? [y/N] `);
+Claimed by ${owner2.name} (${owner2.user_id}). Is this you? [y/N] `);
     if (!ok) {
       clearCreds();
       console.log("\nNot confirmed. Saved credentials were deleted and this agent will not be connected. Run the command again to start fresh.");
       return;
     }
-    creds.ownerUserId = owner.user_id;
-    creds.ownerName = owner.name;
+    creds.ownerUserId = owner2.user_id;
+    creds.ownerName = owner2.name;
     saveCreds(creds);
   }
   const dm = await c.call("open_owner_dm");
