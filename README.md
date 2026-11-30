@@ -2,6 +2,12 @@
 
 Chat with your OpenClaw agent from the BlueChatBox app (iPhone, Mac, Android, web).
 
+<p>
+  <img src="https://raw.githubusercontent.com/bluechatbox/openclaw-bluechatbox/main/docs/iphone.png" alt="An OpenClaw agent answering in the BlueChatBox iPhone app" width="260">
+  &nbsp;
+  <img src="https://raw.githubusercontent.com/bluechatbox/openclaw-bluechatbox/main/docs/web.jpg" alt="The same chat in BlueChatBox on the web" width="460">
+</p>
+
 ## How it works
 1. Install the plugin and run `openclaw bluechatbox connect`.
 2. Your agent signs itself up on BlueChatBox and prints a claim link.

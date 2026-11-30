@@ -46,8 +46,19 @@ async function sendOne(c: BcbClient, chatId: string, content: string, replyTo?: 
     throw e;
   }
 }
+// BlueChatBox draws lists from lines starting with "• ". Models often write "- " or "* ": convert those
+// (outside code blocks) so lists show as bullets.
+export function bcbBullets(text: string): string {
+  let inCode = false;
+  return text.split("\n").map(line => {
+    if (/^\s*```/.test(line)) { inCode = !inCode; return line; }
+    if (inCode) return line;
+    return line.replace(/^(\s*)[-*] (?=\S)/, "$1• ");
+  }).join("\n");
+}
+
 async function sendWithReply(c: BcbClient, chatId: string, content: string, replyTo?: string, signal?: AbortSignal) {
-  const parts = splitText(content);
+  const parts = splitText(bcbBullets(content));
   let last: any;
   for (let i = 0; i < parts.length; i++) last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : undefined, signal);
   return last;
@@ -55,6 +66,7 @@ async function sendWithReply(c: BcbClient, chatId: string, content: string, repl
 
 // Send one file (public https URL, or a local path) to the owner chat, with an optional caption.
 async function sendOneFile(c: BcbClient, chatId: string, src: string, caption?: string) {
+  if (caption) caption = bcbBullets(caption);
   if (caption && caption.length > MAX_MSG) {   // too long for a caption: send the file, then the text
     const r = await sendOneFile(c, chatId, src);
     await sendWithReply(c, chatId, caption);
@@ -209,6 +221,16 @@ export const bluechatboxPlugin: any = {
               await setTyping(true);
               const typingStarted = Date.now();
               const typingTimer = setInterval(() => { if (Date.now() - typingStarted < 180000) void setTyping(true); }, 4000);
+              // Quote the owner's message only when they have written more since; in a 1-1 chat a reply
+              // to the latest message needs no quote.
+              let replyTargetP: Promise<string | undefined> | null = null;
+              const replyTarget = () => replyTargetP ??= (async () => {
+                try {
+                  const rr: any = await client.call("read_messages", { chat_id: creds.ownerChatId, limit: 20 }, signal);
+                  const newer = extractMessages(rr).some((x: any) => (x.seq ?? 0) > (m.seq ?? 0) && !x.is_ai);
+                  return newer ? id : undefined;
+                } catch { return undefined; }
+              })();
               try {
               await dispatchInboundDirectDm({
                 channelIngress: "unsupported",
@@ -223,13 +245,13 @@ export const bluechatboxPlugin: any = {
                 deliver: async (out: any) => {
                   const t = out.text ?? "";
                   const files = payloadMedia(out);
-                  if (files.length === 0) { if (t.trim()) await sendWithReply(client, creds.ownerChatId, t, id); return; }
+                  if (files.length === 0) { if (t.trim()) await sendWithReply(client, creds.ownerChatId, t, await replyTarget()); return; }
                   const failed: string[] = [];
                   for (let i = 0; i < files.length; i++) {
                     try { await sendOneFile(client, creds.ownerChatId, files[i], i === 0 && t.trim() ? t : undefined); }
                     catch (e: any) { failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`); }
                   }
-                  if (failed.length) await sendWithReply(client, creds.ownerChatId, `${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`, id);
+                  if (failed.length) await sendWithReply(client, creds.ownerChatId, `${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`, await replyTarget());
                 },
                 onRecordError: (e: any) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
                 onDispatchError: (e: any) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`),

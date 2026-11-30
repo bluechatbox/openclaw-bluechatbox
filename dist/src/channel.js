@@ -37,13 +37,25 @@ async function sendOne(c, chatId, content, replyTo, signal) {
     throw e;
   }
 }
+function bcbBullets(text) {
+  let inCode = false;
+  return text.split("\n").map((line) => {
+    if (/^\s*```/.test(line)) {
+      inCode = !inCode;
+      return line;
+    }
+    if (inCode) return line;
+    return line.replace(/^(\s*)[-*] (?=\S)/, "$1\u2022 ");
+  }).join("\n");
+}
 async function sendWithReply(c, chatId, content, replyTo, signal) {
-  const parts = splitText(content);
+  const parts = splitText(bcbBullets(content));
   let last;
   for (let i = 0; i < parts.length; i++) last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : void 0, signal);
   return last;
 }
 async function sendOneFile(c, chatId, src, caption) {
+  if (caption) caption = bcbBullets(caption);
   if (caption && caption.length > MAX_MSG) {
     const r = await sendOneFile(c, chatId, src);
     await sendWithReply(c, chatId, caption);
@@ -211,6 +223,16 @@ const bluechatboxPlugin = {
                 const typingTimer = setInterval(() => {
                   if (Date.now() - typingStarted < 18e4) void setTyping(true);
                 }, 4e3);
+                let replyTargetP = null;
+                const replyTarget = () => replyTargetP ??= (async () => {
+                  try {
+                    const rr = await client.call("read_messages", { chat_id: creds.ownerChatId, limit: 20 }, signal);
+                    const newer = extractMessages(rr).some((x) => (x.seq ?? 0) > (m.seq ?? 0) && !x.is_ai);
+                    return newer ? id : void 0;
+                  } catch {
+                    return void 0;
+                  }
+                })();
                 try {
                   await dispatchInboundDirectDm({
                     channelIngress: "unsupported",
@@ -234,7 +256,7 @@ const bluechatboxPlugin = {
                       const t = out.text ?? "";
                       const files = payloadMedia(out);
                       if (files.length === 0) {
-                        if (t.trim()) await sendWithReply(client, creds.ownerChatId, t, id);
+                        if (t.trim()) await sendWithReply(client, creds.ownerChatId, t, await replyTarget());
                         return;
                       }
                       const failed = [];
@@ -245,7 +267,7 @@ const bluechatboxPlugin = {
                           failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`);
                         }
                       }
-                      if (failed.length) await sendWithReply(client, creds.ownerChatId, `${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`, id);
+                      if (failed.length) await sendWithReply(client, creds.ownerChatId, `${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`, await replyTarget());
                     },
                     onRecordError: (e) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
                     onDispatchError: (e) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`)
@@ -286,6 +308,7 @@ const bluechatboxPlugin = {
   }
 };
 export {
+  bcbBullets,
   bluechatboxPlugin,
   splitText
 };
