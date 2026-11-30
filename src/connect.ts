@@ -16,7 +16,8 @@ export async function connect(name: string, opts: { yes?: boolean } = {}) {
   const link = creds.claimUri ?? `https://bluechatbox.com/settings?claim=${creds.claimCode}`;
   if (!creds.ownerUserId) {
     console.log(`\nOpen this link on your phone or computer, sign in to BlueChatBox, and approve "${creds.agentName}":\n\n  ${link}\n`);
-    console.log("Waiting for you to claim it... (keep this link private: whoever claims it controls this agent)");
+    console.log("Waiting for you to claim it. No notification is sent: opening the link (or typing the code in BlueChatBox under Settings → AI Agents) is the only step.");
+    console.log("Keep this link private: whoever claims it controls this agent.");
     let owner: any = null;
     for (let i = 0; i < 180 && !owner; i++) {
       const w: any = await c.call("whoami");
@@ -36,9 +37,9 @@ export async function connect(name: string, opts: { yes?: boolean } = {}) {
   creds.ownerChatId = dm?.chat_id ?? dm?.id ?? (typeof dm === "string" ? dm : undefined);
   saveCreds(creds);
   console.log(`Connected to ${creds.ownerName}. Owner chat: ${creds.ownerChatId}`);
-  try { execFileSync("openclaw", ["config", "set", "channels.bluechatbox.enabled", "true"], { stdio: "inherit" }); } catch {}
+  try { execFileSync("openclaw", ["config", "set", "channels.bluechatbox.enabled", "true"], { stdio: "ignore" }); } catch {}
   await c.call("send_message", { chat_id: creds.ownerChatId, content: "Hi! I'm your OpenClaw agent, now connected to BlueChatBox. Say hello." });
-  console.log("Done. Restart the gateway (openclaw gateway restart) and message your agent in BlueChatBox.");
+  console.log("Done. If the OpenClaw gateway is running, restart it (openclaw gateway restart); otherwise start it. Then message your agent in BlueChatBox.");
 }
 
 // Is this agent connected, and does BlueChatBox still accept its sign-in?

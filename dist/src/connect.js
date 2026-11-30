@@ -22,7 +22,8 @@ Open this link on your phone or computer, sign in to BlueChatBox, and approve "$
 
   ${link}
 `);
-    console.log("Waiting for you to claim it... (keep this link private: whoever claims it controls this agent)");
+    console.log("Waiting for you to claim it. No notification is sent: opening the link (or typing the code in BlueChatBox under Settings \u2192 AI Agents) is the only step.");
+    console.log("Keep this link private: whoever claims it controls this agent.");
     let owner = null;
     for (let i = 0; i < 180 && !owner; i++) {
       const w = await c.call("whoami");
@@ -46,11 +47,11 @@ Claimed by ${owner.name} (${owner.user_id}). Is this you? [y/N] `);
   saveCreds(creds);
   console.log(`Connected to ${creds.ownerName}. Owner chat: ${creds.ownerChatId}`);
   try {
-    execFileSync("openclaw", ["config", "set", "channels.bluechatbox.enabled", "true"], { stdio: "inherit" });
+    execFileSync("openclaw", ["config", "set", "channels.bluechatbox.enabled", "true"], { stdio: "ignore" });
   } catch {
   }
   await c.call("send_message", { chat_id: creds.ownerChatId, content: "Hi! I'm your OpenClaw agent, now connected to BlueChatBox. Say hello." });
-  console.log("Done. Restart the gateway (openclaw gateway restart) and message your agent in BlueChatBox.");
+  console.log("Done. If the OpenClaw gateway is running, restart it (openclaw gateway restart); otherwise start it. Then message your agent in BlueChatBox.");
 }
 async function status() {
   const creds = loadCreds();

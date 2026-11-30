@@ -141,110 +141,136 @@ const bluechatboxPlugin = {
             const r = await client.call("wait_for_messages", { after_seq_by_chat: after, timeout_seconds: 25 }, signal);
             backoff = 1e3;
             for (const m of extractMessages(r)) {
-              if (m.chat_id) {
-                after[m.chat_id] = Math.max(after[m.chat_id] ?? 0, m.seq ?? 0);
-                creds.cursors = { ...after };
+              if (m.chat_id) after[m.chat_id] = Math.max(after[m.chat_id] ?? 0, m.seq ?? 0);
+              const id = String(m.id ?? m.message_id ?? `${m.chat_id}:${m.seq}`);
+              try {
+                if (seen.has(id)) continue;
+                seen.add(id);
+                if (seen.size > 2e3) seen.clear();
+                if (m.chat_id !== creds.ownerChatId) continue;
+                if (m.id ?? m.message_id) lastInbound.id = String(m.id ?? m.message_id);
+                const sid = String(m.sender?.user_id ?? m.user_id ?? m.sender_id ?? "");
+                if (creds.ownerUserId && sid && sid !== creds.ownerUserId) continue;
+                if (!sid && creds.ownerUserId) continue;
+                if (m.sender?.is_agent || m.is_mine || m.from_self) continue;
+                const raw = String(m.content ?? m.text ?? "");
+                const { text, items } = parseAttachments(raw);
+                if (!text && items.length === 0) continue;
+                const inputs = [];
+                const problems = [];
+                for (const a of items) {
+                  const r2 = await downloadAttachment(a, maxIn, signal);
+                  if (r2.ok) inputs.push({ path: r2.saved.path, contentType: r2.saved.contentType, fileName: r2.saved.fileName, width: a.width, height: a.height, messageId: String(m.id ?? "") || void 0 });
+                  else problems.push(r2.reason === "too_large" ? `${r2.name} is over ${Math.round(maxIn / 1048576)} MB` : `${r2.name} could not be downloaded`);
+                }
+                if (problems.length) {
+                  try {
+                    await client.call("send_message", { chat_id: creds.ownerChatId, content: `I couldn't open: ${problems.join("; ")}.`, reply_to: id });
+                  } catch {
+                  }
+                }
+                if (!text && inputs.length === 0) continue;
+                const owner = sid || "owner";
+                const tries = creds.inflight?.id === id ? (creds.inflight.tries ?? 0) + 1 : 1;
+                if (tries > 2) {
+                  ctx.log?.warn?.(`bluechatbox: skipping message ${id} after ${tries - 1} failed attempts`);
+                  try {
+                    await client.call("send_message", { chat_id: creds.ownerChatId, content: "Sorry, I couldn't answer that message. Please send it again or rephrase it.", reply_to: id });
+                  } catch {
+                  }
+                  continue;
+                }
+                creds.inflight = { id, tries };
                 try {
                   saveCreds(creds);
                 } catch {
                 }
-              }
-              const id = String(m.id ?? m.message_id ?? `${m.chat_id}:${m.seq}`);
-              if (seen.has(id)) continue;
-              seen.add(id);
-              if (seen.size > 2e3) seen.clear();
-              if (m.chat_id !== creds.ownerChatId) continue;
-              if (m.id ?? m.message_id) lastInbound.id = String(m.id ?? m.message_id);
-              const sid = String(m.sender?.user_id ?? m.user_id ?? m.sender_id ?? "");
-              if (creds.ownerUserId && sid && sid !== creds.ownerUserId) continue;
-              if (!sid && creds.ownerUserId) continue;
-              if (m.sender?.is_agent || m.is_mine || m.from_self) continue;
-              const raw = String(m.content ?? m.text ?? "");
-              const { text, items } = parseAttachments(raw);
-              if (!text && items.length === 0) continue;
-              const inputs = [];
-              const problems = [];
-              for (const a of items) {
-                const r2 = await downloadAttachment(a, maxIn, signal);
-                if (r2.ok) inputs.push({ path: r2.saved.path, contentType: r2.saved.contentType, fileName: r2.saved.fileName, width: a.width, height: a.height, messageId: String(m.id ?? "") || void 0 });
-                else problems.push(r2.reason === "too_large" ? `${r2.name} is over ${Math.round(maxIn / 1048576)} MB` : `${r2.name} could not be downloaded`);
-              }
-              if (problems.length) {
-                try {
-                  await client.call("send_message", { chat_id: creds.ownerChatId, content: `I couldn't open: ${problems.join("; ")}.`, reply_to: id });
-                } catch {
-                }
-              }
-              if (!text && inputs.length === 0) continue;
-              const owner = sid || "owner";
-              let quote = "";
-              const replyId = m.reply_to ?? m.reply_to_id ?? m.payload?.reply_to;
-              if (replyId) {
-                try {
-                  const rr = await client.call("read_messages", { chat_id: creds.ownerChatId, limit: 100 }, signal);
-                  const found = extractMessages(rr).find((x) => String(x.id) === String(replyId));
-                  if (found) {
-                    const body = parseAttachments(String(found.content ?? "")).text.replace(/\s+/g, " ").trim();
-                    const what = body ? body.length > 300 ? body.slice(0, 300) + "\u2026" : body : "a photo or file";
-                    quote = `[Replying to ${found.author ?? "an earlier message"}: "${what}"]
+                let quote = "";
+                const replyId = m.reply_to ?? m.reply_to_id ?? m.payload?.reply_to;
+                if (replyId) {
+                  try {
+                    const rr = await client.call("read_messages", { chat_id: creds.ownerChatId, limit: 100 }, signal);
+                    const found = extractMessages(rr).find((x) => String(x.id) === String(replyId));
+                    if (found) {
+                      const body = parseAttachments(String(found.content ?? "")).text.replace(/\s+/g, " ").trim();
+                      const what = body ? body.length > 300 ? body.slice(0, 300) + "\u2026" : body : "a photo or file";
+                      quote = `[Replying to ${found.author ?? "an earlier message"}: "${what}"]
 `;
+                    }
+                  } catch {
                   }
-                } catch {
                 }
-              }
-              const setTyping = async (on) => {
+                const setTyping = async (on) => {
+                  try {
+                    await client.call("set_typing", { chat_id: creds.ownerChatId, typing: on }, signal);
+                  } catch {
+                  }
+                };
+                await setTyping(true);
+                const typingStarted = Date.now();
+                const typingTimer = setInterval(() => {
+                  if (Date.now() - typingStarted < 18e4) void setTyping(true);
+                }, 4e3);
                 try {
-                  await client.call("set_typing", { chat_id: creds.ownerChatId, typing: on }, signal);
-                } catch {
-                }
-              };
-              await setTyping(true);
-              const typingStarted = Date.now();
-              const typingTimer = setInterval(() => {
-                if (Date.now() - typingStarted < 18e4) void setTyping(true);
-              }, 4e3);
-              try {
-                await dispatchInboundDirectDm({
-                  channelIngress: "unsupported",
-                  cfg: ctx.cfg,
-                  channel: ID,
-                  channelLabel: "BlueChatBox",
-                  accountId: "default",
-                  peer: { kind: "direct", id: creds.ownerChatId },
-                  senderId: creds.ownerChatId,
-                  senderAddress: `bluechatbox:${creds.ownerChatId}`,
-                  recipientAddress: `bluechatbox:${creds.agentName}`,
-                  conversationLabel: "BlueChatBox owner chat",
-                  rawBody: text,
-                  bodyForAgent: quote + text,
-                  messageId: id,
-                  ...inputs.length ? { channelRuntime: { inbound: { buildContext: (p) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {},
-                  commandAuthorized: true,
-                  inboundAccessAuthorized: true,
-                  assertAuthority: () => signal.throwIfAborted(),
-                  deliver: async (out) => {
-                    const t = out.text ?? "";
-                    const files = payloadMedia(out);
-                    if (files.length === 0) {
-                      if (t.trim()) await sendWithReply(client, creds.ownerChatId, t, id);
-                      return;
-                    }
-                    const failed = [];
-                    for (let i = 0; i < files.length; i++) {
-                      try {
-                        await sendOneFile(client, creds.ownerChatId, files[i], i === 0 && t.trim() ? t : void 0);
-                      } catch (e) {
-                        failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`);
+                  await dispatchInboundDirectDm({
+                    channelIngress: "unsupported",
+                    cfg: ctx.cfg,
+                    channel: ID,
+                    channelLabel: "BlueChatBox",
+                    accountId: "default",
+                    peer: { kind: "direct", id: creds.ownerChatId },
+                    senderId: creds.ownerChatId,
+                    senderAddress: `bluechatbox:${creds.ownerChatId}`,
+                    recipientAddress: `bluechatbox:${creds.agentName}`,
+                    conversationLabel: "BlueChatBox owner chat",
+                    rawBody: text,
+                    bodyForAgent: quote + text,
+                    messageId: id,
+                    ...inputs.length ? { channelRuntime: { inbound: { buildContext: (p) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {},
+                    commandAuthorized: true,
+                    inboundAccessAuthorized: true,
+                    assertAuthority: () => signal.throwIfAborted(),
+                    deliver: async (out) => {
+                      const t = out.text ?? "";
+                      const files = payloadMedia(out);
+                      if (files.length === 0) {
+                        if (t.trim()) await sendWithReply(client, creds.ownerChatId, t, id);
+                        return;
                       }
-                    }
-                    if (failed.length) await sendWithReply(client, creds.ownerChatId, `${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`, id);
-                  },
-                  onRecordError: (e) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
-                  onDispatchError: (e) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`)
-                });
+                      const failed = [];
+                      for (let i = 0; i < files.length; i++) {
+                        try {
+                          await sendOneFile(client, creds.ownerChatId, files[i], i === 0 && t.trim() ? t : void 0);
+                        } catch (e) {
+                          failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`);
+                        }
+                      }
+                      if (failed.length) await sendWithReply(client, creds.ownerChatId, `${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`, id);
+                    },
+                    onRecordError: (e) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
+                    onDispatchError: (e) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`)
+                  });
+                } finally {
+                  clearInterval(typingTimer);
+                  await setTyping(false);
+                }
               } finally {
-                clearInterval(typingTimer);
-                await setTyping(false);
+                if (signal.aborted) {
+                  if (creds.inflight?.id === id) {
+                    creds.inflight = { id, tries: Math.max(0, creds.inflight.tries - 1) };
+                    try {
+                      saveCreds(creds);
+                    } catch {
+                    }
+                  }
+                } else {
+                  if (creds.inflight?.id === id) delete creds.inflight;
+                  creds.cursors = { ...after };
+                  try {
+                    saveCreds(creds);
+                  } catch {
+                  }
+                }
               }
             }
           } catch (e) {

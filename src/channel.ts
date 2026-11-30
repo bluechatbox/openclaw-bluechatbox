@@ -155,8 +155,11 @@ export const bluechatboxPlugin: any = {
             const r = await client.call("wait_for_messages", { after_seq_by_chat: after, timeout_seconds: 25 }, signal);
             backoff = 1000;
             for (const m of extractMessages(r)) {
-              if (m.chat_id) { after[m.chat_id] = Math.max(after[m.chat_id] ?? 0, m.seq ?? 0); creds.cursors = { ...after }; try { saveCreds(creds); } catch {} }
+              // Move past this message in memory now, but save that to disk only once it's handled: if the
+              // gateway stops or crashes while answering, the message is answered after the restart.
+              if (m.chat_id) after[m.chat_id] = Math.max(after[m.chat_id] ?? 0, m.seq ?? 0);
               const id = String(m.id ?? m.message_id ?? `${m.chat_id}:${m.seq}`);
+              try {
               if (seen.has(id)) continue; seen.add(id); if (seen.size > 2000) seen.clear();
               if (m.chat_id !== creds.ownerChatId) continue;           // owner DM only
               if (m.id ?? m.message_id) lastInbound.id = String(m.id ?? m.message_id);
@@ -179,6 +182,14 @@ export const bluechatboxPlugin: any = {
               }
               if (!text && inputs.length === 0) continue;
               const owner = sid || "owner";
+              // A message that crashed the gateway twice is skipped, so one bad message can't stop the agent for good.
+              const tries = creds.inflight?.id === id ? (creds.inflight.tries ?? 0) + 1 : 1;
+              if (tries > 2) {
+                ctx.log?.warn?.(`bluechatbox: skipping message ${id} after ${tries - 1} failed attempts`);
+                try { await client.call("send_message", { chat_id: creds.ownerChatId, content: "Sorry, I couldn't answer that message. Please send it again or rephrase it.", reply_to: id }); } catch {}
+                continue;
+              }
+              creds.inflight = { id, tries }; try { saveCreds(creds); } catch {}
               // When your owner replies to a message, tell the agent which one (BlueChatBox sends only its id).
               let quote = "";
               const replyId = m.reply_to ?? m.reply_to_id ?? m.payload?.reply_to;
@@ -224,6 +235,16 @@ export const bluechatboxPlugin: any = {
                 onDispatchError: (e: any) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`),
               } as any);
               } finally { clearInterval(typingTimer); await setTyping(false); }
+              } finally {
+                if (signal.aborted) {
+                  // Stopped mid-reply (a gateway restart): leave the cursor on disk where it was so this
+                  // message is answered after the restart; a restart doesn't count as a failed try.
+                  if (creds.inflight?.id === id) { creds.inflight = { id, tries: Math.max(0, creds.inflight.tries - 1) }; try { saveCreds(creds); } catch {} }
+                } else {
+                  if (creds.inflight?.id === id) delete creds.inflight;
+                  creds.cursors = { ...after }; try { saveCreds(creds); } catch {}
+                }
+              }
             }
           } catch (e: any) {
             if (signal.aborted) break;

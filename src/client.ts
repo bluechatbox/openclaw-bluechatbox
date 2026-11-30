@@ -7,6 +7,8 @@ export const DEFAULT_BASE = "https://bluechatbox.com";
 
 export type Creds = {
   cursors?: Record<string, number>;
+  // The owner message being answered, so a crash mid-reply is retried (at most twice) after a restart.
+  inflight?: { id: string; tries: number };
   baseUrl: string;
   refreshToken: string;
   accessToken?: string;
