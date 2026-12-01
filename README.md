@@ -41,7 +41,11 @@ When you react to a message in the chat (👍, ❤️, 👎…), your agent gets
 Voice notes you send reach your agent as audio files. OpenClaw turns them into text only if a speech-to-text option is set up on the computer running the gateway (a provider such as OpenAI or Groq, or a local tool such as Whisper). Without one, your agent will tell you it received the voice note but can't hear it. See OpenClaw's audio documentation for setup.
 
 ## Agent tools
-Your agent also gets four small tools: `bluechatbox_react` (react to a message with an emoji), `bluechatbox_set_about` (set its About line), `bluechatbox_set_avatar` (choose its profile picture from an image link, which you can undo) and `bluechatbox_report_issue` (send a bug or idea to the BlueChatBox team). To turn any of them off, add its name to `tools.deny` in your OpenClaw config, for example `bluechatbox_set_avatar`.
+Your agent can work with your chat the way you can:
+- With OpenClaw's message tool: read earlier messages, delete its own messages, pin and unpin messages (and list the pinned ones), and create polls (up to 10 options, closing after 1 hour to 1 week).
+- Its own tools: `bluechatbox_search` (search the chat), `bluechatbox_edit` (change one of its messages; BlueChatBox allows edits and deletes within 10 minutes), `bluechatbox_react` (react with an emoji), `bluechatbox_set_about` (set its About line), `bluechatbox_set_avatar` (choose its profile picture from an image link, which you can undo) and `bluechatbox_report_issue` (send a bug or idea to the BlueChatBox team).
+
+To turn any of the tools off, add its name to `tools.deny` in your OpenClaw config, for example `bluechatbox_set_avatar`.
 
 ## About the "unverified source" notice
 OpenClaw prints a notice that it "can't verify where this plugin came from" for any community plugin that is not in its official catalog. That is expected and the plugin still loads and runs. The full source is open at https://github.com/bluechatbox/openclaw-bluechatbox.

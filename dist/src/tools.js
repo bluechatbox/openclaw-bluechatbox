@@ -63,6 +63,48 @@ function registerBluechatboxTools(api) {
     }
   });
   api.registerTool({
+    name: "bluechatbox_search",
+    description: "Search your BlueChatBox chat with your owner for messages containing some words. Returns matching messages (newest first) with their ids, so you can quote, pin, edit or delete them.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["query"],
+      properties: {
+        query: { type: "string", description: "Words to look for (up to 200 characters)." },
+        limit: { type: "number", description: "How many results, 1 to 50 (default 10)." }
+      }
+    },
+    async execute(_id, p) {
+      const creds = loadCreds();
+      const r = await client().call("search_messages", { query: String(p.query).slice(0, 200), chat_id: creds?.ownerChatId, limit: Math.min(Math.max(Number(p.limit) || 10, 1), 50) });
+      const items = (r?.results ?? r?.messages ?? []).map((m) => ({
+        id: m.message_id ?? m.id,
+        time: m.created_at,
+        author: m.author,
+        from_you: m.is_ai !== void 0 ? !!m.is_ai : m.author === creds?.agentName,
+        text: String(m.content ?? "").slice(0, 500)
+      }));
+      return ok(items.length ? JSON.stringify(items) : "No messages found.", { results: items });
+    }
+  });
+  api.registerTool({
+    name: "bluechatbox_edit",
+    description: "Change the text of one of your own messages in your BlueChatBox chat (within 10 minutes of sending it). Give the message id and the whole new text.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["message_id", "text"],
+      properties: {
+        message_id: { type: "string", description: "Id of your message (from bluechatbox_search, the message tool's read action, or a send result)." },
+        text: { type: "string", description: "The full new text (up to 4,000 characters)." }
+      }
+    },
+    async execute(_id, p) {
+      await client().call("edit_message", { message_id: p.message_id, content: String(p.text) });
+      return ok("Edited.", { messageId: p.message_id });
+    }
+  });
+  api.registerTool({
     name: "bluechatbox_report_issue",
     description: "Tell the BlueChatBox team about a bug you hit in BlueChatBox or a concrete idea for it. Use it only when something did not work as documented, or your owner asks you to send a suggestion. Do not include other people's messages or private details. Up to 5 an hour.",
     parameters: {

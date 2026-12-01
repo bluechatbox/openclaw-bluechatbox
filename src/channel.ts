@@ -8,6 +8,7 @@ import * as systemEventSdk from "openclaw/plugin-sdk/system-event-runtime";
 import { parseAttachments, downloadAttachment, readLocalFile, DEFAULT_MAX_IN_MB } from "./media.js";
 import { BcbClient, loadCreds, saveCreds } from "./client.js";
 import { lastInbound } from "./tools.js";
+import { bluechatboxActions } from "./actions.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
@@ -309,8 +310,17 @@ export const bluechatboxPlugin: any = {
   ...basePlugin,
   // blockStreaming: with streaming on, a reply arrives in blocks; the plugin grows one message from them.
   capabilities: { ...(basePlugin as any).capabilities, blockStreaming: true },
+  // The shared `message` tool's actions on this chat: read, search, edit, delete, pin, polls.
+  actions: bluechatboxActions,
   // Tells the agent it can send buttons here.
-  agentPrompt: { ...(basePlugin as any).agentPrompt, messageToolCapabilities: () => ["inlineButtons"] },
+  agentPrompt: {
+    ...(basePlugin as any).agentPrompt,
+    messageToolCapabilities: () => ["inlineButtons"],
+    messageToolHints: () => [
+      "BlueChatBox has one chat, with your owner. For read, delete, pin, unpin, list-pins and poll, leave the target empty: they always act on this chat.",
+      "To search the chat use the bluechatbox_search tool; to change one of your messages use bluechatbox_edit. Use messageId for delete/pin (ids come from read or search). You can edit or delete only your own messages, within 10 minutes of sending.",
+    ],
+  },
   streaming: { blockStreamingCoalesceDefaults: { minChars: 200, idleMs: 1500 } },
   meta: { ...(basePlugin as any).meta, label: "BlueChatBox", selectionLabel: "BlueChatBox", docsPath: "/channels/bluechatbox", blurb: "Chat with your OpenClaw agent from the BlueChatBox app on iPhone, Android, Mac and web." },
   // BlueChatBox has exactly one chat per agent: the owner's. Any target the agent names means that chat.

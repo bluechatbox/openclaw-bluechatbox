@@ -42,7 +42,9 @@
       "bluechatbox_react",
       "bluechatbox_set_about",
       "bluechatbox_set_avatar",
-      "bluechatbox_report_issue"
+      "bluechatbox_report_issue",
+      "bluechatbox_search",
+      "bluechatbox_edit"
     ]
   },
   "toolMetadata": {
@@ -56,6 +58,12 @@
       "optional": false
     },
     "bluechatbox_report_issue": {
+      "optional": false
+    },
+    "bluechatbox_search": {
+      "optional": false
+    },
+    "bluechatbox_edit": {
       "optional": false
     }
   }
