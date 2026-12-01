@@ -68,6 +68,18 @@ Claimed by ${owner2.name} (${owner2.user_id}). Is this you? [y/N] `);
     execFileSync("openclaw", ["config", "set", "channels.bluechatbox.enabled", "true"], { stdio: "ignore" });
   } catch {
   }
+  try {
+    let cur = "";
+    try {
+      cur = execFileSync("openclaw", ["config", "get", "commands.ownerAllowFrom"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    } catch {
+    }
+    if (!/^\[\s*"/.test(cur)) {
+      execFileSync("openclaw", ["config", "set", "commands.ownerAllowFrom", JSON.stringify([`bluechatbox:${creds.ownerChatId}`]), "--strict-json"], { stdio: "ignore" });
+      console.log("You are now listed as the owner of this OpenClaw (commands.ownerAllowFrom), so commands like /login work from BlueChatBox.");
+    }
+  } catch {
+  }
   await c.call("send_message", { chat_id: creds.ownerChatId, content: "Hi! I'm your OpenClaw agent, now connected to BlueChatBox. Say hello." });
   console.log("Done. If the OpenClaw gateway is running, restart it (openclaw gateway restart); otherwise start it. Then message your agent in BlueChatBox.");
 }

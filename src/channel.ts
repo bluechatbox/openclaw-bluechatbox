@@ -1,8 +1,13 @@
 import { createChatChannelPlugin, createChannelPluginBase } from "openclaw/plugin-sdk/channel-core";
 import { dispatchInboundDirectDm, buildChannelInboundEventContext, toInboundMediaFacts } from "openclaw/plugin-sdk/channel-inbound";
+import * as inboundSdk from "openclaw/plugin-sdk/channel-inbound";
+import * as routingSdk from "openclaw/plugin-sdk/routing";
+import * as outboundSdk from "openclaw/plugin-sdk/channel-outbound";
+import * as payloadSdk from "openclaw/plugin-sdk/reply-payload";
 import { parseAttachments, downloadAttachment, readLocalFile, DEFAULT_MAX_IN_MB } from "./media.js";
 import { BcbClient, loadCreds, saveCreds } from "./client.js";
 import { lastInbound } from "./tools.js";
+import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
 
@@ -36,13 +41,16 @@ export function splitText(text: string, max = MAX_MSG): string[] {
 }
 
 // send_message with reply_to; if BlueChatBox says the replied-to message isn't in this chat, send it plain.
-async function sendOne(c: BcbClient, chatId: string, content: string, replyTo?: string, signal?: AbortSignal) {
+async function sendOne(c: BcbClient, chatId: string, content: string, replyTo?: string, signal?: AbortSignal, buttons?: Btn[]) {
+  const extra = buttons?.length ? { buttons } : {};
   try {
-    return await c.call("send_message", { chat_id: chatId, content, ...(replyTo ? { reply_to: replyTo } : {}) }, signal);
+    return await c.call("send_message", { chat_id: chatId, content, ...(replyTo ? { reply_to: replyTo } : {}), ...extra }, signal);
   } catch (e: any) {
-    if (replyTo && /isn't in this chat|not in this chat|reply/i.test(String(e?.message ?? e))) {
-      return await c.call("send_message", { chat_id: chatId, content }, signal);
+    const msg = String(e?.message ?? e);
+    if (replyTo && /isn't in this chat|not in this chat|reply/i.test(msg)) {
+      return await c.call("send_message", { chat_id: chatId, content, ...extra }, signal);
     }
+    if (buttons?.length && /button/i.test(msg)) return await c.call("send_message", { chat_id: chatId, content }, signal); // older server
     throw e;
   }
 }
@@ -57,10 +65,105 @@ export function bcbBullets(text: string): string {
   }).join("\n");
 }
 
-async function sendWithReply(c: BcbClient, chatId: string, content: string, replyTo?: string, signal?: AbortSignal) {
+// BlueChatBox shows "typing…" while an agent works. Calls go out one at a time, in order, so a late
+// "typing on" can never land after the "typing off" that ends a reply.
+class Typing {
+  private chain: Promise<unknown> = Promise.resolve();
+  private quietUntil = 0;
+  constructor(private c: BcbClient, private chatId: string) {}
+  set(on: boolean, signal?: AbortSignal) {
+    dbg("typing", on, Date.now() < this.quietUntil ? "quiet" : "");
+    if (on && Date.now() < this.quietUntil) return this.chain;
+    this.chain = this.chain.then(async () => {
+      if (on && Date.now() < this.quietUntil) return;
+      try { await this.c.call("set_typing", { chat_id: this.chatId, typing: on }, signal); } catch {}
+    });
+    return this.chain;
+  }
+  // The reply is done: clear typing, and don't let a late refresh bring it back for a while.
+  done() { this.quietUntil = Date.now() + 20000; return this.set(false); }
+  reset() { this.quietUntil = 0; }
+}
+
+// Buttons: OpenClaw approvals, slash commands and question choices become BlueChatBox quick-reply
+// buttons. A tap sends the same text the person would type, so OpenClaw's text path resolves it.
+type Btn = { label: string; reply: string };
+function cut(s: string, n: number) { s = s.replace(/\s+/g, " ").trim(); return s.length <= n ? s : s.slice(0, n - 1).trimEnd() + "…"; }
+function buttonReply(b: any): string | undefined {
+  const a = b?.action;
+  if (!a) return typeof b?.value === "string" && b.value.startsWith("/") ? b.value : undefined;
+  if (a.type === "command" && typeof a.command === "string") return a.command.startsWith("/") ? a.command : `/${a.command}`;
+  if (a.type === "approval" && a.approvalId && a.decision) return `/approve ${a.approvalId} ${a.decision}`;
+  if (a.type === "question" && "optionValue" in a && b.label) return String(b.label);
+  // A callback button sends its label back as the person's reply, which the agent reads as their choice.
+  if (a.type === "callback" && b.label) return String(b.label);
+  return undefined;
+}
+export function presentationButtons(out: any): Btn[] | undefined {
+  const ready = out?.channelData?.bluechatbox?.buttons;   // already rendered by renderPresentation
+  if (Array.isArray(ready) && ready.length) return ready.slice(0, 6);
+  const blocks: any[] = out?.presentation?.blocks ?? [];
+  const btns: Btn[] = [];
+  for (const blk of blocks) {
+    if (blk?.type !== "buttons") continue;
+    for (const b of blk.buttons ?? []) {
+      const reply = buttonReply(b);
+      if (reply && b.label) btns.push({ label: cut(String(b.label), 40), reply: reply.slice(0, 200) });
+    }
+  }
+  return btns.length ? btns.slice(0, 6) : undefined;
+}
+function presentationText(out: any): string {
+  const text = String(out?.text ?? "");
+  // The buttons show natively, so the fallback (which lists them as text) is only for an empty message.
+  if (!out?.presentation || text.trim()) return text;
+  try { return renderMessagePresentationFallbackText({ presentation: out.presentation, text }) || text; } catch { return text; }
+}
+// Like the SDK's dispatchInboundDirectDm, but also passes onPartialReply so a reply can stream into one
+// growing message. Falls back to dispatchInboundDirectDm when this OpenClaw lacks any of the pieces.
+async function dispatchDm(e: any) {
+  const I: any = inboundSdk, R: any = routingSdk, O: any = outboundSdk, P: any = payloadSdk;
+  const ok = typeof I.dispatchChannelInboundTurn === "function" && typeof I.createChannelInboundEnvelopeBuilderAsync === "function"
+    && typeof R.resolveAgentRoute === "function" && typeof O.createChannelMessageReplyPipeline === "function";
+  if (!ok || !e.onPartialReply) { const { onPartialReply, ...rest } = e; return await dispatchInboundDirectDm(rest); }
+  const route = R.resolveAgentRoute({ cfg: e.cfg, channel: e.channel, accountId: e.accountId, peer: e.peer });
+  const body = (await I.createChannelInboundEnvelopeBuilderAsync({ cfg: e.cfg, route }))({ channel: e.channelLabel, from: e.conversationLabel, body: e.rawBody, timestamp: e.timestamp });
+  const build = e.channelRuntime?.inbound?.buildContext ?? buildChannelInboundEventContext;
+  const ctxPayload = await Promise.resolve(build({
+    channel: e.channel, accountId: route.accountId, provider: e.provider, surface: e.surface, messageId: e.messageId, messageIdFull: e.messageId, timestamp: e.timestamp,
+    from: e.senderAddress, sender: { id: e.senderId, name: e.conversationLabel },
+    conversation: { kind: "direct", id: e.peer.id, routePeer: e.peer, label: e.conversationLabel },
+    route: { agentId: route.agentId, accountId: route.accountId, routeSessionKey: route.sessionKey, dispatchSessionKey: route.sessionKey },
+    reply: { to: e.recipientAddress, originatingTo: e.senderAddress },
+    message: { body, bodyForAgent: e.bodyForAgent ?? e.rawBody, rawBody: e.rawBody, commandBody: e.rawBody },
+    access: { commands: { authorized: e.commandAuthorized === true } }, channelIngress: e.channelIngress,
+    extra: { NativeDirectUserId: e.peer.id, OriginatingChannel: e.channel },
+  }));
+  const { onModelSelected, ...pipeline } = O.createChannelMessageReplyPipeline({ cfg: e.cfg, agentId: route.agentId, channel: e.channel, accountId: route.accountId ?? e.accountId });
+  const norm = typeof P.normalizeOutboundReplyPayload === "function" ? P.normalizeOutboundReplyPayload : (x: any) => x;
+  await I.dispatchChannelInboundTurn({
+    cfg: e.cfg, channel: e.channel, accountId: route.accountId ?? e.accountId,
+    route: { agentId: route.agentId, sessionKey: route.sessionKey }, ctxPayload, assertAuthority: e.assertAuthority,
+    record: { onRecordError: e.onRecordError },
+    delivery: { deliver: async (x: any) => await e.deliver(norm(x)), onError: e.onDispatchError },
+    replyPipeline: pipeline,
+    replyOptions: { onModelSelected, onPartialReply: e.onPartialReply, onAssistantMessageStart: e.onAssistantMessageStart, onAgentRunTerminalOutcome: e.onAgentRunTerminalOutcome },
+  });
+}
+// Debug trace (BLUECHATBOX_DEBUG=1, or the file ~/.openclaw/bluechatbox/debug exists).
+import * as fsDbg from "node:fs"; import * as osDbg from "node:os"; import * as pathDbg from "node:path";
+const DBG_ON = process.env.BLUECHATBOX_DEBUG === "1" || fsDbg.existsSync(pathDbg.join(osDbg.homedir(), ".openclaw", "bluechatbox", "debug"));
+export function dbg(...a: any[]) { if (!DBG_ON) return; try { fsDbg.appendFileSync("/tmp/bcb-openclaw-debug.log", `${new Date().toISOString()} ${a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")}\n`); } catch {} }
+const squash = (t: string) => t.replace(/\s+/g, " ").trim();
+
+function messageIdOf(r: any): string | undefined { return r?.message?.id ?? r?.id ?? undefined; }
+
+async function sendWithReply(c: BcbClient, chatId: string, content: string, replyTo?: string, signal?: AbortSignal, buttons?: Btn[]) {
   const parts = splitText(bcbBullets(content));
   let last: any;
-  for (let i = 0; i < parts.length; i++) last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : undefined, signal);
+  for (let i = 0; i < parts.length; i++) {
+    last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : undefined, signal, i === parts.length - 1 ? buttons : undefined);
+  }
   return last;
 }
 
@@ -102,9 +205,41 @@ const basePlugin = createChatChannelPlugin<Account, any, any, 2>({
   security: { dm: { channelKey: ID, resolvePolicy: () => "open", resolveAllowFrom: () => ["*"], defaultPolicy: "open" } } as any,
 
   outbound: {
+    base: {
+      // Buttons render natively as quick replies (up to 6, labels up to 40 characters).
+      presentationCapabilities: { supported: true, buttons: true, limits: { actions: { maxActions: 6, maxLabelLength: 40 } } },
+      // A message with buttons (or anything structured) that the agent sends with its message tool.
+      // OpenClaw's message tool: turn button blocks into BlueChatBox quick replies. Without this, OpenClaw
+      // flattens buttons into a text list.
+      renderPresentation: ({ payload, presentation }: any) => {
+        const buttons = presentationButtons({ presentation });
+        if (!buttons) return null;
+        const rest = { ...presentation, blocks: (presentation?.blocks ?? []).filter((b: any) => b?.type !== "buttons") };
+        let text = String(payload?.text ?? "").trim();
+        if (!text && rest.blocks.length) { try { text = renderMessagePresentationFallbackText({ presentation: rest }) ?? ""; } catch {} }
+        if (!text) text = presentation?.title ?? "Choose one:";
+        return { ...payload, text, channelData: { ...(payload?.channelData ?? {}), bluechatbox: { buttons } } };
+      },
+      sendPayload: async (ctx: any) => {
+        dbg("sendPayload", { text: String(ctx?.payload?.text ?? "").slice(0, 80), presentation: ctx?.payload?.presentation, interactive: ctx?.payload?.interactive });
+        const creds = loadCreds(); if (!creds?.ownerChatId) throw new Error("BlueChatBox is not connected yet");
+        const c = new BcbClient(creds);
+        const out = ctx.payload ?? {};
+        const buttons = presentationButtons(out);
+        const text = presentationText(out);
+        const files = payloadMedia(out);
+        let r: any;
+        for (let i = 0; i < files.length; i++) r = await sendOneFile(c, creds.ownerChatId, files[i], i === 0 && !buttons && text.trim() ? text : undefined);
+        if (text.trim() && (buttons || !files.length)) r = await sendWithReply(c, creds.ownerChatId, text, ctx.replyToId ?? out.replyToId, undefined, buttons);
+        return { channel: ID, messageId: String(messageIdOf(r) ?? Date.now()) };
+      },
+    },
     attachedResults: {
       channel: ID,
       sendText: async (params: any) => {
+        const pb = presentationButtons(params?.payload ?? params);
+        if (pb) { const creds0 = loadCreds(); if (creds0?.ownerChatId) { const r0 = await sendWithReply(new BcbClient(creds0), creds0.ownerChatId, params.text, params.replyToId, undefined, pb); return { messageId: String(messageIdOf(r0) ?? Date.now()) }; } }
+        dbg("sendText", { keys: Object.keys(params ?? {}), text: String(params?.text ?? "").slice(0, 80), payload: params?.payload ? { keys: Object.keys(params.payload), presentation: params.payload.presentation } : undefined });
         const creds = loadCreds(); if (!creds?.ownerChatId) throw new Error("BlueChatBox is not connected yet. Run: openclaw bluechatbox connect");
         const c = new BcbClient(creds);
         const r = await sendWithReply(c, creds.ownerChatId, params.text, params.replyToId);
@@ -125,6 +260,11 @@ const basePlugin = createChatChannelPlugin<Account, any, any, 2>({
 
 export const bluechatboxPlugin: any = {
   ...basePlugin,
+  // blockStreaming: with streaming on, a reply arrives in blocks; the plugin grows one message from them.
+  capabilities: { ...(basePlugin as any).capabilities, blockStreaming: true },
+  // Tells the agent it can send buttons here.
+  agentPrompt: { ...(basePlugin as any).agentPrompt, messageToolCapabilities: () => ["inlineButtons"] },
+  streaming: { blockStreamingCoalesceDefaults: { minChars: 200, idleMs: 1500 } },
   meta: { ...(basePlugin as any).meta, label: "BlueChatBox", selectionLabel: "BlueChatBox", docsPath: "/channels/bluechatbox", blurb: "Chat with your OpenClaw agent from the BlueChatBox app on iPhone, Android, Mac and web." },
   // BlueChatBox has exactly one chat per agent: the owner's. Any target the agent names means that chat.
   messaging: {
@@ -151,6 +291,7 @@ export const bluechatboxPlugin: any = {
       const maxIn = (cfgMb > 0 ? cfgMb : DEFAULT_MAX_IN_MB) * 1024 * 1024;
       let after: Record<string, number> = {};
       let backoff = 1000;
+      const typing = new Typing(client, creds.ownerChatId);
       ctx.log?.info?.(`bluechatbox: listening as ${creds.agentName}`);
       // First poll without cursor would replay history; prime cursors by reading once with timeout 0.
       if (creds.cursors && Object.keys(creds.cursors).length) {
@@ -217,10 +358,68 @@ export const bluechatboxPlugin: any = {
                 } catch {}
               }
               // Show "typing…" for as long as the agent is working (refreshed, capped at 3 minutes).
-              const setTyping = async (on: boolean) => { try { await client.call("set_typing", { chat_id: creds.ownerChatId, typing: on }, signal); } catch {} };
-              await setTyping(true);
+              typing.reset();
+              await typing.set(true, signal);
               const typingStarted = Date.now();
-              const typingTimer = setInterval(() => { if (Date.now() - typingStarted < 180000) void setTyping(true); }, 4000);
+              const typingTimer = setInterval(() => { if (Date.now() - typingStarted < 180000) void typing.set(true, signal); }, 4000);
+              // Streaming: when OpenClaw sends a reply in blocks, grow one message instead of sending several.
+              const stream = { id: undefined as string | undefined, text: "", edits: 0, at: 0 };
+              const finishStream = async () => {
+                if (stream.id && stream.edits > 0) {
+                  try { await client.call("edit_message", { message_id: stream.id, content: stream.text, streaming_done: true }); } catch {}
+                }
+                stream.id = undefined; stream.text = ""; stream.edits = 0;
+              };
+              // Live streaming: OpenClaw's partial replies grow one message (edits at most every 1.5 s).
+              const live = { id: undefined as string | undefined, text: "", sent: "", edits: 0, last: 0, timer: null as any, chain: Promise.resolve() as Promise<unknown> };
+              const shown: string[] = [];
+              const liveFlush = () => {
+                live.timer = null;
+                live.chain = live.chain.then(async () => {
+                  const t = live.text;
+                  if (!t.trim() || t === live.sent || t.length > MAX_MSG) return;
+                  if (!live.id) { void typing.done(); live.id = messageIdOf(await sendText(t)); }  // the streaming bubble shows its own dots
+                  else { await client.call("edit_message", { message_id: live.id, content: t, streaming: true }); live.edits++; }
+                  live.sent = t; live.last = Date.now();
+                }).catch(() => {});
+              };
+              // One finish at a time: the run-end signal and the final delivery can arrive together.
+              let finishing: Promise<void> | null = null;
+              const liveFinish = (finalText?: string): Promise<void> => {
+                const next = (finishing ?? Promise.resolve()).then(() => liveFinishNow(finalText));
+                const mine = finishing = next.finally(() => { if (finishing === mine) finishing = null; });
+                return mine;
+              };
+              const liveFinishNow = async (finalText?: string) => {
+                if (live.timer) { clearTimeout(live.timer); live.timer = null; }
+                dbg("live finish: waiting"); await live.chain;
+                let rest: string[] = [];
+                if (live.id) {
+                  let t = finalText ?? live.text;
+                  if (t.length > MAX_MSG) { const parts = splitText(t); t = parts[0]; rest = parts.slice(1); }
+                  if (t !== live.sent || live.edits > 0) {
+                    dbg("live done: sending"); try { await client.call("edit_message", { message_id: live.id, content: t, streaming_done: true }); } catch {} dbg("live done: sent");
+                  }
+                  shown.push(squash(finalText ?? live.text));
+                }
+                live.id = undefined; live.text = ""; live.sent = ""; live.edits = 0;
+                for (const part of rest) await sendText(part);
+              };
+              const onPartialReply = async (p: any) => {
+                const t = bcbBullets(String(p?.text ?? "")).trimEnd();
+                dbg("partial", t.length);
+                if (!t.trim()) return;
+                // A new assistant message (after a tool call, say) starts its own bubble.
+                if (live.text && !t.startsWith(live.text.slice(0, 40))) await liveFinish();
+                live.text = t;
+                if (!live.timer) live.timer = setTimeout(liveFlush, live.id ? Math.max(0, 1500 - (Date.now() - live.last)) : 400);
+              };
+              let replied = false;
+              const sendText = async (t: string, buttons?: Btn[]) => {
+                const target = replied ? undefined : await replyTarget();
+                replied = true;
+                return await sendWithReply(client, creds.ownerChatId, t, target, undefined, buttons);
+              };
               // Quote the owner's message only when they have written more since; in a 1-1 chat a reply
               // to the latest message needs no quote.
               let replyTargetP: Promise<string | undefined> | null = null;
@@ -232,7 +431,11 @@ export const bluechatboxPlugin: any = {
                 } catch { return undefined; }
               })();
               try {
-              await dispatchInboundDirectDm({
+              await dispatchDm({
+                onPartialReply,
+                onAssistantMessageStart: async () => { dbg("assistant start", { live: !!live.id }); if (live.id) await liveFinish(); },
+                // The agent's run is over (OpenClaw may still do follow-up work): settle the reply now.
+                onAgentRunTerminalOutcome: (o: string) => { dbg("run outcome", o); void typing.done(); void liveFinish(); },
                 channelIngress: "unsupported",
                 cfg: ctx.cfg, channel: ID, channelLabel: "BlueChatBox", accountId: "default",
                 peer: { kind: "direct", id: creds.ownerChatId }, senderId: creds.ownerChatId,
@@ -242,21 +445,54 @@ export const bluechatboxPlugin: any = {
                 ...(inputs.length ? { channelRuntime: { inbound: { buildContext: (p: any) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {}),
                 commandAuthorized: true, inboundAccessAuthorized: true,
                 assertAuthority: () => signal.throwIfAborted(),
-                deliver: async (out: any) => {
-                  const t = out.text ?? "";
+                deliver: async (out: any) => { try { await (async () => {
+                  dbg("deliver", { text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
+                  const buttons = presentationButtons(out);
+                  const t = buttons ? presentationText(out) : (out.text ?? "");
                   const files = payloadMedia(out);
-                  if (files.length === 0) { if (t.trim()) await sendWithReply(client, creds.ownerChatId, t, await replyTarget()); return; }
+                  if (files.length === 0) {
+                    const body = bcbBullets(t).trim();
+                    if (!body) return;
+                    // Let any streamed message settle first, so we know whether this text is already on screen.
+                    if (finishing) await finishing;
+                    await live.chain;
+                    // Already on screen from live streaming: just make the streamed message final.
+                    if (live.id && (squash(live.text).includes(squash(body)) || squash(body).startsWith(squash(live.text).slice(0, 40)))) {
+                      await liveFinish(squash(body).length >= squash(live.text).length ? body : undefined); return;
+                    }
+                    if (!buttons && shown.some(x => x.includes(squash(body)))) return;
+                    await liveFinish();
+                    if (buttons) { await finishStream(); await sendText(body, buttons); return; }
+                    // A further block of the same reply, soon after the last one: add it to that message.
+                    if (stream.id && Date.now() - stream.at < 60000) {
+                      const combined = `${stream.text}\n\n${body}`;
+                      if (combined.length <= MAX_MSG) {
+                        try {
+                          await client.call("edit_message", { message_id: stream.id, content: combined, streaming: true });
+                          stream.text = combined; stream.edits++; stream.at = Date.now();
+                          return;
+                        } catch { /* too old to edit, or an older server: send it as a new message */ }
+                      }
+                      await finishStream();
+                    }
+                    if (body.length > MAX_MSG) { await finishStream(); await sendText(body); return; }
+                    const r = await sendText(body);
+                    stream.id = messageIdOf(r); stream.text = body; stream.edits = 0; stream.at = Date.now();
+                    return;
+                  }
+                  await liveFinish(); await finishStream();
                   const failed: string[] = [];
                   for (let i = 0; i < files.length; i++) {
                     try { await sendOneFile(client, creds.ownerChatId, files[i], i === 0 && t.trim() ? t : undefined); }
                     catch (e: any) { failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`); }
                   }
-                  if (failed.length) await sendWithReply(client, creds.ownerChatId, `${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`, await replyTarget());
+                  if (failed.length) await sendText(`${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`);
+                })(); } finally { await typing.done(); } // a reply is on screen: stop "typing…" now, not when OpenClaw wraps up the turn
                 },
                 onRecordError: (e: any) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
                 onDispatchError: (e: any) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`),
               } as any);
-              } finally { clearInterval(typingTimer); await setTyping(false); }
+              } finally { clearInterval(typingTimer); await liveFinish(); await finishStream(); await typing.done(); }
               } finally {
                 if (signal.aborted) {
                   // Stopped mid-reply (a gateway restart): leave the cursor on disk where it was so this

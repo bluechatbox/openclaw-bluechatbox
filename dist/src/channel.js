@@ -1,8 +1,13 @@
 import { createChatChannelPlugin, createChannelPluginBase } from "openclaw/plugin-sdk/channel-core";
 import { dispatchInboundDirectDm, buildChannelInboundEventContext, toInboundMediaFacts } from "openclaw/plugin-sdk/channel-inbound";
+import * as inboundSdk from "openclaw/plugin-sdk/channel-inbound";
+import * as routingSdk from "openclaw/plugin-sdk/routing";
+import * as outboundSdk from "openclaw/plugin-sdk/channel-outbound";
+import * as payloadSdk from "openclaw/plugin-sdk/reply-payload";
 import { parseAttachments, downloadAttachment, readLocalFile, DEFAULT_MAX_IN_MB } from "./media.js";
 import { BcbClient, loadCreds, saveCreds } from "./client.js";
 import { lastInbound } from "./tools.js";
+import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
@@ -17,23 +22,26 @@ function splitText(text, max = MAX_MSG) {
   const out = [];
   let rest = text.trim();
   while (rest.length > max) {
-    let cut = rest.lastIndexOf("\n\n", max);
-    if (cut < max * 0.5) cut = rest.lastIndexOf("\n", max);
-    if (cut < max * 0.5) cut = rest.lastIndexOf(" ", max);
-    if (cut < max * 0.5) cut = max;
-    out.push(rest.slice(0, cut).trim());
-    rest = rest.slice(cut).trim();
+    let cut2 = rest.lastIndexOf("\n\n", max);
+    if (cut2 < max * 0.5) cut2 = rest.lastIndexOf("\n", max);
+    if (cut2 < max * 0.5) cut2 = rest.lastIndexOf(" ", max);
+    if (cut2 < max * 0.5) cut2 = max;
+    out.push(rest.slice(0, cut2).trim());
+    rest = rest.slice(cut2).trim();
   }
   if (rest) out.push(rest);
   return out;
 }
-async function sendOne(c, chatId, content, replyTo, signal) {
+async function sendOne(c, chatId, content, replyTo, signal, buttons) {
+  const extra = buttons?.length ? { buttons } : {};
   try {
-    return await c.call("send_message", { chat_id: chatId, content, ...replyTo ? { reply_to: replyTo } : {} }, signal);
+    return await c.call("send_message", { chat_id: chatId, content, ...replyTo ? { reply_to: replyTo } : {}, ...extra }, signal);
   } catch (e) {
-    if (replyTo && /isn't in this chat|not in this chat|reply/i.test(String(e?.message ?? e))) {
-      return await c.call("send_message", { chat_id: chatId, content }, signal);
+    const msg = String(e?.message ?? e);
+    if (replyTo && /isn't in this chat|not in this chat|reply/i.test(msg)) {
+      return await c.call("send_message", { chat_id: chatId, content, ...extra }, signal);
     }
+    if (buttons?.length && /button/i.test(msg)) return await c.call("send_message", { chat_id: chatId, content }, signal);
     throw e;
   }
 }
@@ -48,10 +56,137 @@ function bcbBullets(text) {
     return line.replace(/^(\s*)[-*] (?=\S)/, "$1\u2022 ");
   }).join("\n");
 }
-async function sendWithReply(c, chatId, content, replyTo, signal) {
+class Typing {
+  constructor(c, chatId) {
+    this.c = c;
+    this.chatId = chatId;
+  }
+  c;
+  chatId;
+  chain = Promise.resolve();
+  quietUntil = 0;
+  set(on, signal) {
+    dbg("typing", on, Date.now() < this.quietUntil ? "quiet" : "");
+    if (on && Date.now() < this.quietUntil) return this.chain;
+    this.chain = this.chain.then(async () => {
+      if (on && Date.now() < this.quietUntil) return;
+      try {
+        await this.c.call("set_typing", { chat_id: this.chatId, typing: on }, signal);
+      } catch {
+      }
+    });
+    return this.chain;
+  }
+  // The reply is done: clear typing, and don't let a late refresh bring it back for a while.
+  done() {
+    this.quietUntil = Date.now() + 2e4;
+    return this.set(false);
+  }
+  reset() {
+    this.quietUntil = 0;
+  }
+}
+function cut(s, n) {
+  s = s.replace(/\s+/g, " ").trim();
+  return s.length <= n ? s : s.slice(0, n - 1).trimEnd() + "\u2026";
+}
+function buttonReply(b) {
+  const a = b?.action;
+  if (!a) return typeof b?.value === "string" && b.value.startsWith("/") ? b.value : void 0;
+  if (a.type === "command" && typeof a.command === "string") return a.command.startsWith("/") ? a.command : `/${a.command}`;
+  if (a.type === "approval" && a.approvalId && a.decision) return `/approve ${a.approvalId} ${a.decision}`;
+  if (a.type === "question" && "optionValue" in a && b.label) return String(b.label);
+  if (a.type === "callback" && b.label) return String(b.label);
+  return void 0;
+}
+function presentationButtons(out) {
+  const ready = out?.channelData?.bluechatbox?.buttons;
+  if (Array.isArray(ready) && ready.length) return ready.slice(0, 6);
+  const blocks = out?.presentation?.blocks ?? [];
+  const btns = [];
+  for (const blk of blocks) {
+    if (blk?.type !== "buttons") continue;
+    for (const b of blk.buttons ?? []) {
+      const reply = buttonReply(b);
+      if (reply && b.label) btns.push({ label: cut(String(b.label), 40), reply: reply.slice(0, 200) });
+    }
+  }
+  return btns.length ? btns.slice(0, 6) : void 0;
+}
+function presentationText(out) {
+  const text = String(out?.text ?? "");
+  if (!out?.presentation || text.trim()) return text;
+  try {
+    return renderMessagePresentationFallbackText({ presentation: out.presentation, text }) || text;
+  } catch {
+    return text;
+  }
+}
+async function dispatchDm(e) {
+  const I = inboundSdk, R = routingSdk, O = outboundSdk, P = payloadSdk;
+  const ok = typeof I.dispatchChannelInboundTurn === "function" && typeof I.createChannelInboundEnvelopeBuilderAsync === "function" && typeof R.resolveAgentRoute === "function" && typeof O.createChannelMessageReplyPipeline === "function";
+  if (!ok || !e.onPartialReply) {
+    const { onPartialReply, ...rest } = e;
+    return await dispatchInboundDirectDm(rest);
+  }
+  const route = R.resolveAgentRoute({ cfg: e.cfg, channel: e.channel, accountId: e.accountId, peer: e.peer });
+  const body = (await I.createChannelInboundEnvelopeBuilderAsync({ cfg: e.cfg, route }))({ channel: e.channelLabel, from: e.conversationLabel, body: e.rawBody, timestamp: e.timestamp });
+  const build = e.channelRuntime?.inbound?.buildContext ?? buildChannelInboundEventContext;
+  const ctxPayload = await Promise.resolve(build({
+    channel: e.channel,
+    accountId: route.accountId,
+    provider: e.provider,
+    surface: e.surface,
+    messageId: e.messageId,
+    messageIdFull: e.messageId,
+    timestamp: e.timestamp,
+    from: e.senderAddress,
+    sender: { id: e.senderId, name: e.conversationLabel },
+    conversation: { kind: "direct", id: e.peer.id, routePeer: e.peer, label: e.conversationLabel },
+    route: { agentId: route.agentId, accountId: route.accountId, routeSessionKey: route.sessionKey, dispatchSessionKey: route.sessionKey },
+    reply: { to: e.recipientAddress, originatingTo: e.senderAddress },
+    message: { body, bodyForAgent: e.bodyForAgent ?? e.rawBody, rawBody: e.rawBody, commandBody: e.rawBody },
+    access: { commands: { authorized: e.commandAuthorized === true } },
+    channelIngress: e.channelIngress,
+    extra: { NativeDirectUserId: e.peer.id, OriginatingChannel: e.channel }
+  }));
+  const { onModelSelected, ...pipeline } = O.createChannelMessageReplyPipeline({ cfg: e.cfg, agentId: route.agentId, channel: e.channel, accountId: route.accountId ?? e.accountId });
+  const norm = typeof P.normalizeOutboundReplyPayload === "function" ? P.normalizeOutboundReplyPayload : (x) => x;
+  await I.dispatchChannelInboundTurn({
+    cfg: e.cfg,
+    channel: e.channel,
+    accountId: route.accountId ?? e.accountId,
+    route: { agentId: route.agentId, sessionKey: route.sessionKey },
+    ctxPayload,
+    assertAuthority: e.assertAuthority,
+    record: { onRecordError: e.onRecordError },
+    delivery: { deliver: async (x) => await e.deliver(norm(x)), onError: e.onDispatchError },
+    replyPipeline: pipeline,
+    replyOptions: { onModelSelected, onPartialReply: e.onPartialReply, onAssistantMessageStart: e.onAssistantMessageStart, onAgentRunTerminalOutcome: e.onAgentRunTerminalOutcome }
+  });
+}
+import * as fsDbg from "node:fs";
+import * as osDbg from "node:os";
+import * as pathDbg from "node:path";
+const DBG_ON = process.env.BLUECHATBOX_DEBUG === "1" || fsDbg.existsSync(pathDbg.join(osDbg.homedir(), ".openclaw", "bluechatbox", "debug"));
+function dbg(...a) {
+  if (!DBG_ON) return;
+  try {
+    fsDbg.appendFileSync("/tmp/bcb-openclaw-debug.log", `${(/* @__PURE__ */ new Date()).toISOString()} ${a.map((x) => typeof x === "string" ? x : JSON.stringify(x)).join(" ")}
+`);
+  } catch {
+  }
+}
+const squash = (t) => t.replace(/\s+/g, " ").trim();
+function messageIdOf(r) {
+  return r?.message?.id ?? r?.id ?? void 0;
+}
+async function sendWithReply(c, chatId, content, replyTo, signal, buttons) {
   const parts = splitText(bcbBullets(content));
   let last;
-  for (let i = 0; i < parts.length; i++) last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : void 0, signal);
+  for (let i = 0; i < parts.length; i++) {
+    last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : void 0, signal, i === parts.length - 1 ? buttons : void 0);
+  }
   return last;
 }
 async function sendOneFile(c, chatId, src, caption) {
@@ -86,9 +221,53 @@ const basePlugin = createChatChannelPlugin({
   // The owner is the only person who can DM an agent on BlueChatBox, so DMs are pre-authorised.
   security: { dm: { channelKey: ID, resolvePolicy: () => "open", resolveAllowFrom: () => ["*"], defaultPolicy: "open" } },
   outbound: {
+    base: {
+      // Buttons render natively as quick replies (up to 6, labels up to 40 characters).
+      presentationCapabilities: { supported: true, buttons: true, limits: { actions: { maxActions: 6, maxLabelLength: 40 } } },
+      // A message with buttons (or anything structured) that the agent sends with its message tool.
+      // OpenClaw's message tool: turn button blocks into BlueChatBox quick replies. Without this, OpenClaw
+      // flattens buttons into a text list.
+      renderPresentation: ({ payload, presentation }) => {
+        const buttons = presentationButtons({ presentation });
+        if (!buttons) return null;
+        const rest = { ...presentation, blocks: (presentation?.blocks ?? []).filter((b) => b?.type !== "buttons") };
+        let text = String(payload?.text ?? "").trim();
+        if (!text && rest.blocks.length) {
+          try {
+            text = renderMessagePresentationFallbackText({ presentation: rest }) ?? "";
+          } catch {
+          }
+        }
+        if (!text) text = presentation?.title ?? "Choose one:";
+        return { ...payload, text, channelData: { ...payload?.channelData ?? {}, bluechatbox: { buttons } } };
+      },
+      sendPayload: async (ctx) => {
+        dbg("sendPayload", { text: String(ctx?.payload?.text ?? "").slice(0, 80), presentation: ctx?.payload?.presentation, interactive: ctx?.payload?.interactive });
+        const creds = loadCreds();
+        if (!creds?.ownerChatId) throw new Error("BlueChatBox is not connected yet");
+        const c = new BcbClient(creds);
+        const out = ctx.payload ?? {};
+        const buttons = presentationButtons(out);
+        const text = presentationText(out);
+        const files = payloadMedia(out);
+        let r;
+        for (let i = 0; i < files.length; i++) r = await sendOneFile(c, creds.ownerChatId, files[i], i === 0 && !buttons && text.trim() ? text : void 0);
+        if (text.trim() && (buttons || !files.length)) r = await sendWithReply(c, creds.ownerChatId, text, ctx.replyToId ?? out.replyToId, void 0, buttons);
+        return { channel: ID, messageId: String(messageIdOf(r) ?? Date.now()) };
+      }
+    },
     attachedResults: {
       channel: ID,
       sendText: async (params) => {
+        const pb = presentationButtons(params?.payload ?? params);
+        if (pb) {
+          const creds0 = loadCreds();
+          if (creds0?.ownerChatId) {
+            const r0 = await sendWithReply(new BcbClient(creds0), creds0.ownerChatId, params.text, params.replyToId, void 0, pb);
+            return { messageId: String(messageIdOf(r0) ?? Date.now()) };
+          }
+        }
+        dbg("sendText", { keys: Object.keys(params ?? {}), text: String(params?.text ?? "").slice(0, 80), payload: params?.payload ? { keys: Object.keys(params.payload), presentation: params.payload.presentation } : void 0 });
         const creds = loadCreds();
         if (!creds?.ownerChatId) throw new Error("BlueChatBox is not connected yet. Run: openclaw bluechatbox connect");
         const c = new BcbClient(creds);
@@ -109,6 +288,11 @@ const basePlugin = createChatChannelPlugin({
 });
 const bluechatboxPlugin = {
   ...basePlugin,
+  // blockStreaming: with streaming on, a reply arrives in blocks; the plugin grows one message from them.
+  capabilities: { ...basePlugin.capabilities, blockStreaming: true },
+  // Tells the agent it can send buttons here.
+  agentPrompt: { ...basePlugin.agentPrompt, messageToolCapabilities: () => ["inlineButtons"] },
+  streaming: { blockStreamingCoalesceDefaults: { minChars: 200, idleMs: 1500 } },
   meta: { ...basePlugin.meta, label: "BlueChatBox", selectionLabel: "BlueChatBox", docsPath: "/channels/bluechatbox", blurb: "Chat with your OpenClaw agent from the BlueChatBox app on iPhone, Android, Mac and web." },
   // BlueChatBox has exactly one chat per agent: the owner's. Any target the agent names means that chat.
   messaging: {
@@ -135,6 +319,7 @@ const bluechatboxPlugin = {
       const maxIn = (cfgMb > 0 ? cfgMb : DEFAULT_MAX_IN_MB) * 1024 * 1024;
       let after = {};
       let backoff = 1e3;
+      const typing = new Typing(client, creds.ownerChatId);
       ctx.log?.info?.(`bluechatbox: listening as ${creds.agentName}`);
       if (creds.cursors && Object.keys(creds.cursors).length) {
         after = { ...creds.cursors };
@@ -212,17 +397,96 @@ const bluechatboxPlugin = {
                   } catch {
                   }
                 }
-                const setTyping = async (on) => {
-                  try {
-                    await client.call("set_typing", { chat_id: creds.ownerChatId, typing: on }, signal);
-                  } catch {
-                  }
-                };
-                await setTyping(true);
+                typing.reset();
+                await typing.set(true, signal);
                 const typingStarted = Date.now();
                 const typingTimer = setInterval(() => {
-                  if (Date.now() - typingStarted < 18e4) void setTyping(true);
+                  if (Date.now() - typingStarted < 18e4) void typing.set(true, signal);
                 }, 4e3);
+                const stream = { id: void 0, text: "", edits: 0, at: 0 };
+                const finishStream = async () => {
+                  if (stream.id && stream.edits > 0) {
+                    try {
+                      await client.call("edit_message", { message_id: stream.id, content: stream.text, streaming_done: true });
+                    } catch {
+                    }
+                  }
+                  stream.id = void 0;
+                  stream.text = "";
+                  stream.edits = 0;
+                };
+                const live = { id: void 0, text: "", sent: "", edits: 0, last: 0, timer: null, chain: Promise.resolve() };
+                const shown = [];
+                const liveFlush = () => {
+                  live.timer = null;
+                  live.chain = live.chain.then(async () => {
+                    const t = live.text;
+                    if (!t.trim() || t === live.sent || t.length > MAX_MSG) return;
+                    if (!live.id) {
+                      void typing.done();
+                      live.id = messageIdOf(await sendText(t));
+                    } else {
+                      await client.call("edit_message", { message_id: live.id, content: t, streaming: true });
+                      live.edits++;
+                    }
+                    live.sent = t;
+                    live.last = Date.now();
+                  }).catch(() => {
+                  });
+                };
+                let finishing = null;
+                const liveFinish = (finalText) => {
+                  const next = (finishing ?? Promise.resolve()).then(() => liveFinishNow(finalText));
+                  const mine = finishing = next.finally(() => {
+                    if (finishing === mine) finishing = null;
+                  });
+                  return mine;
+                };
+                const liveFinishNow = async (finalText) => {
+                  if (live.timer) {
+                    clearTimeout(live.timer);
+                    live.timer = null;
+                  }
+                  dbg("live finish: waiting");
+                  await live.chain;
+                  let rest = [];
+                  if (live.id) {
+                    let t = finalText ?? live.text;
+                    if (t.length > MAX_MSG) {
+                      const parts = splitText(t);
+                      t = parts[0];
+                      rest = parts.slice(1);
+                    }
+                    if (t !== live.sent || live.edits > 0) {
+                      dbg("live done: sending");
+                      try {
+                        await client.call("edit_message", { message_id: live.id, content: t, streaming_done: true });
+                      } catch {
+                      }
+                      dbg("live done: sent");
+                    }
+                    shown.push(squash(finalText ?? live.text));
+                  }
+                  live.id = void 0;
+                  live.text = "";
+                  live.sent = "";
+                  live.edits = 0;
+                  for (const part of rest) await sendText(part);
+                };
+                const onPartialReply = async (p) => {
+                  const t = bcbBullets(String(p?.text ?? "")).trimEnd();
+                  dbg("partial", t.length);
+                  if (!t.trim()) return;
+                  if (live.text && !t.startsWith(live.text.slice(0, 40))) await liveFinish();
+                  live.text = t;
+                  if (!live.timer) live.timer = setTimeout(liveFlush, live.id ? Math.max(0, 1500 - (Date.now() - live.last)) : 400);
+                };
+                let replied = false;
+                const sendText = async (t, buttons) => {
+                  const target = replied ? void 0 : await replyTarget();
+                  replied = true;
+                  return await sendWithReply(client, creds.ownerChatId, t, target, void 0, buttons);
+                };
                 let replyTargetP = null;
                 const replyTarget = () => replyTargetP ??= (async () => {
                   try {
@@ -234,7 +498,18 @@ const bluechatboxPlugin = {
                   }
                 })();
                 try {
-                  await dispatchInboundDirectDm({
+                  await dispatchDm({
+                    onPartialReply,
+                    onAssistantMessageStart: async () => {
+                      dbg("assistant start", { live: !!live.id });
+                      if (live.id) await liveFinish();
+                    },
+                    // The agent's run is over (OpenClaw may still do follow-up work): settle the reply now.
+                    onAgentRunTerminalOutcome: (o) => {
+                      dbg("run outcome", o);
+                      void typing.done();
+                      void liveFinish();
+                    },
                     channelIngress: "unsupported",
                     cfg: ctx.cfg,
                     channel: ID,
@@ -253,28 +528,80 @@ const bluechatboxPlugin = {
                     inboundAccessAuthorized: true,
                     assertAuthority: () => signal.throwIfAborted(),
                     deliver: async (out) => {
-                      const t = out.text ?? "";
-                      const files = payloadMedia(out);
-                      if (files.length === 0) {
-                        if (t.trim()) await sendWithReply(client, creds.ownerChatId, t, await replyTarget());
-                        return;
+                      try {
+                        await (async () => {
+                          dbg("deliver", { text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
+                          const buttons = presentationButtons(out);
+                          const t = buttons ? presentationText(out) : out.text ?? "";
+                          const files = payloadMedia(out);
+                          if (files.length === 0) {
+                            const body = bcbBullets(t).trim();
+                            if (!body) return;
+                            if (finishing) await finishing;
+                            await live.chain;
+                            if (live.id && (squash(live.text).includes(squash(body)) || squash(body).startsWith(squash(live.text).slice(0, 40)))) {
+                              await liveFinish(squash(body).length >= squash(live.text).length ? body : void 0);
+                              return;
+                            }
+                            if (!buttons && shown.some((x) => x.includes(squash(body)))) return;
+                            await liveFinish();
+                            if (buttons) {
+                              await finishStream();
+                              await sendText(body, buttons);
+                              return;
+                            }
+                            if (stream.id && Date.now() - stream.at < 6e4) {
+                              const combined = `${stream.text}
+
+${body}`;
+                              if (combined.length <= MAX_MSG) {
+                                try {
+                                  await client.call("edit_message", { message_id: stream.id, content: combined, streaming: true });
+                                  stream.text = combined;
+                                  stream.edits++;
+                                  stream.at = Date.now();
+                                  return;
+                                } catch {
+                                }
+                              }
+                              await finishStream();
+                            }
+                            if (body.length > MAX_MSG) {
+                              await finishStream();
+                              await sendText(body);
+                              return;
+                            }
+                            const r2 = await sendText(body);
+                            stream.id = messageIdOf(r2);
+                            stream.text = body;
+                            stream.edits = 0;
+                            stream.at = Date.now();
+                            return;
+                          }
+                          await liveFinish();
+                          await finishStream();
+                          const failed = [];
+                          for (let i = 0; i < files.length; i++) {
+                            try {
+                              await sendOneFile(client, creds.ownerChatId, files[i], i === 0 && t.trim() ? t : void 0);
+                            } catch (e) {
+                              failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`);
+                            }
+                          }
+                          if (failed.length) await sendText(`${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`);
+                        })();
+                      } finally {
+                        await typing.done();
                       }
-                      const failed = [];
-                      for (let i = 0; i < files.length; i++) {
-                        try {
-                          await sendOneFile(client, creds.ownerChatId, files[i], i === 0 && t.trim() ? t : void 0);
-                        } catch (e) {
-                          failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`);
-                        }
-                      }
-                      if (failed.length) await sendWithReply(client, creds.ownerChatId, `${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`, await replyTarget());
                     },
                     onRecordError: (e) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
                     onDispatchError: (e) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`)
                   });
                 } finally {
                   clearInterval(typingTimer);
-                  await setTyping(false);
+                  await liveFinish();
+                  await finishStream();
+                  await typing.done();
                 }
               } finally {
                 if (signal.aborted) {
@@ -310,5 +637,7 @@ const bluechatboxPlugin = {
 export {
   bcbBullets,
   bluechatboxPlugin,
+  dbg,
+  presentationButtons,
   splitText
 };

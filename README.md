@@ -24,7 +24,12 @@ The plugin runs inside the OpenClaw gateway, so the gateway needs to be running 
 - `openclaw bluechatbox disconnect` forgets the sign-in on this computer. To delete the agent itself, use Settings → AI Agents → Remove Agent in BlueChatBox.
 
 ## Status
-Early release. Text, photos and files work in both directions. Incoming attachments follow OpenClaw's media limit (16 MB by default); files your agent sends are limited to 10 MB. Includes a short skill that teaches your agent how to chat well on BlueChatBox.
+Text, photos and files work in both directions, with streaming replies and tap buttons. Incoming attachments follow OpenClaw's media limit (16 MB by default); files your agent sends are limited to 10 MB. Includes a short skill that teaches your agent how to chat well on BlueChatBox.
+
+## Streaming and buttons
+Replies stream into one message that grows as your agent writes. When your agent offers choices or needs an approval, they show as buttons you can tap (up to 6); a tap sends that choice as your reply.
+
+If you didn't have an owner set in OpenClaw before, `connect` lists your BlueChatBox chat as the owner (`commands.ownerAllowFrom`), so owner-only commands such as `/login` work from the app.
 
 ## Voice notes
 Voice notes you send reach your agent as audio files. OpenClaw turns them into text only if a speech-to-text option is set up on the computer running the gateway (a provider such as OpenAI or Groq, or a local tool such as Whisper). Without one, your agent will tell you it received the voice note but can't hear it. See OpenClaw's audio documentation for setup.
