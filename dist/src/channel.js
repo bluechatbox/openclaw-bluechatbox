@@ -33,8 +33,8 @@ function splitText(text, max = MAX_MSG) {
   if (rest) out.push(rest);
   return out;
 }
-async function sendOne(c, chatId, content, replyTo, signal, buttons) {
-  const extra = buttons?.length ? { buttons } : {};
+async function sendOne(c, chatId, content, replyTo, signal, buttons, streaming = false) {
+  const extra = { ...buttons?.length ? { buttons } : {}, ...streaming ? { streaming: true } : {} };
   try {
     return await c.call("send_message", { chat_id: chatId, content, ...replyTo ? { reply_to: replyTo } : {}, ...extra }, signal);
   } catch (e) {
@@ -42,7 +42,9 @@ async function sendOne(c, chatId, content, replyTo, signal, buttons) {
     if (replyTo && /isn't in this chat|not in this chat|reply/i.test(msg)) {
       return await c.call("send_message", { chat_id: chatId, content, ...extra }, signal);
     }
-    if (buttons?.length && /button/i.test(msg)) return await c.call("send_message", { chat_id: chatId, content }, signal);
+    if (buttons?.length && /button/i.test(msg) || streaming && /streaming/i.test(msg)) {
+      return await c.call("send_message", { chat_id: chatId, content, ...replyTo ? { reply_to: replyTo } : {} }, signal);
+    }
     throw e;
   }
 }
@@ -195,11 +197,11 @@ const squash = (t) => t.replace(/\s+/g, " ").trim();
 function messageIdOf(r) {
   return r?.message?.id ?? r?.id ?? void 0;
 }
-async function sendWithReply(c, chatId, content, replyTo, signal, buttons) {
+async function sendWithReply(c, chatId, content, replyTo, signal, buttons, streaming = false) {
   const parts = splitText(bcbBullets(withChoices(content, buttons)));
   let last;
   for (let i = 0; i < parts.length; i++) {
-    last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : void 0, signal, i === parts.length - 1 ? buttons : void 0);
+    last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : void 0, signal, i === parts.length - 1 ? buttons : void 0, streaming && parts.length === 1);
   }
   return last;
 }
@@ -485,7 +487,7 @@ const bluechatboxPlugin = {
                     if (!t.trim() || t === live.sent || t.length > MAX_MSG) return;
                     if (!live.id) {
                       void typing.done();
-                      live.id = messageIdOf(await sendText(t));
+                      live.id = messageIdOf(await sendText(t, void 0, true));
                     } else {
                       await client.call("edit_message", { message_id: live.id, content: t, streaming: true });
                       live.edits++;
@@ -518,7 +520,7 @@ const bluechatboxPlugin = {
                       t = parts[0];
                       rest = parts.slice(1);
                     }
-                    if (t !== live.sent || live.edits > 0) {
+                    {
                       dbg("live done: sending");
                       try {
                         await client.call("edit_message", { message_id: live.id, content: t, streaming_done: true });
@@ -543,10 +545,10 @@ const bluechatboxPlugin = {
                   if (!live.timer) live.timer = setTimeout(liveFlush, live.id ? Math.max(0, 1500 - (Date.now() - live.last)) : 400);
                 };
                 let replied = false;
-                const sendText = async (t, buttons) => {
+                const sendText = async (t, buttons, streaming = false) => {
                   const target = replied ? void 0 : await replyTarget();
                   replied = true;
-                  return await sendWithReply(client, creds.ownerChatId, t, target, void 0, buttons);
+                  return await sendWithReply(client, creds.ownerChatId, t, target, void 0, buttons, streaming);
                 };
                 let replyTargetP = null;
                 const replyTarget = () => replyTargetP ??= (async () => {

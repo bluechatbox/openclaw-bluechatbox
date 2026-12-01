@@ -42,8 +42,9 @@ export function splitText(text: string, max = MAX_MSG): string[] {
 }
 
 // send_message with reply_to; if BlueChatBox says the replied-to message isn't in this chat, send it plain.
-async function sendOne(c: BcbClient, chatId: string, content: string, replyTo?: string, signal?: AbortSignal, buttons?: Btn[]) {
-  const extra = buttons?.length ? { buttons } : {};
+async function sendOne(c: BcbClient, chatId: string, content: string, replyTo?: string, signal?: AbortSignal, buttons?: Btn[], streaming = false) {
+  // streaming: more edits follow, so BlueChatBox holds the notification until the streaming_done edit.
+  const extra: any = { ...(buttons?.length ? { buttons } : {}), ...(streaming ? { streaming: true } : {}) };
   try {
     return await c.call("send_message", { chat_id: chatId, content, ...(replyTo ? { reply_to: replyTo } : {}), ...extra }, signal);
   } catch (e: any) {
@@ -51,7 +52,9 @@ async function sendOne(c: BcbClient, chatId: string, content: string, replyTo?: 
     if (replyTo && /isn't in this chat|not in this chat|reply/i.test(msg)) {
       return await c.call("send_message", { chat_id: chatId, content, ...extra }, signal);
     }
-    if (buttons?.length && /button/i.test(msg)) return await c.call("send_message", { chat_id: chatId, content }, signal); // older server
+    if ((buttons?.length && /button/i.test(msg)) || (streaming && /streaming/i.test(msg))) {
+      return await c.call("send_message", { chat_id: chatId, content, ...(replyTo ? { reply_to: replyTo } : {}) }, signal); // older server
+    }
     throw e;
   }
 }
@@ -172,11 +175,11 @@ const squash = (t: string) => t.replace(/\s+/g, " ").trim();
 
 function messageIdOf(r: any): string | undefined { return r?.message?.id ?? r?.id ?? undefined; }
 
-async function sendWithReply(c: BcbClient, chatId: string, content: string, replyTo?: string, signal?: AbortSignal, buttons?: Btn[]) {
+async function sendWithReply(c: BcbClient, chatId: string, content: string, replyTo?: string, signal?: AbortSignal, buttons?: Btn[], streaming = false) {
   const parts = splitText(bcbBullets(withChoices(content, buttons)));
   let last: any;
   for (let i = 0; i < parts.length; i++) {
-    last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : undefined, signal, i === parts.length - 1 ? buttons : undefined);
+    last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : undefined, signal, i === parts.length - 1 ? buttons : undefined, streaming && parts.length === 1);
   }
   return last;
 }
@@ -426,7 +429,7 @@ export const bluechatboxPlugin: any = {
                 live.chain = live.chain.then(async () => {
                   const t = live.text;
                   if (!t.trim() || t === live.sent || t.length > MAX_MSG) return;
-                  if (!live.id) { void typing.done(); live.id = messageIdOf(await sendText(t)); }  // the streaming bubble shows its own dots
+                  if (!live.id) { void typing.done(); live.id = messageIdOf(await sendText(t, undefined, true)); }  // the streaming bubble shows its own dots
                   else { await client.call("edit_message", { message_id: live.id, content: t, streaming: true }); live.edits++; }
                   live.sent = t; live.last = Date.now();
                 }).catch(() => {});
@@ -445,7 +448,7 @@ export const bluechatboxPlugin: any = {
                 if (live.id) {
                   let t = finalText ?? live.text;
                   if (t.length > MAX_MSG) { const parts = splitText(t); t = parts[0]; rest = parts.slice(1); }
-                  if (t !== live.sent || live.edits > 0) {
+                  {
                     dbg("live done: sending"); try { await client.call("edit_message", { message_id: live.id, content: t, streaming_done: true }); } catch {} dbg("live done: sent");
                   }
                   shown.push(squash(finalText ?? live.text));
@@ -463,10 +466,10 @@ export const bluechatboxPlugin: any = {
                 if (!live.timer) live.timer = setTimeout(liveFlush, live.id ? Math.max(0, 1500 - (Date.now() - live.last)) : 400);
               };
               let replied = false;
-              const sendText = async (t: string, buttons?: Btn[]) => {
+              const sendText = async (t: string, buttons?: Btn[], streaming = false) => {
                 const target = replied ? undefined : await replyTarget();
                 replied = true;
-                return await sendWithReply(client, creds.ownerChatId, t, target, undefined, buttons);
+                return await sendWithReply(client, creds.ownerChatId, t, target, undefined, buttons, streaming);
               };
               // Quote the owner's message only when they have written more since; in a 1-1 chat a reply
               // to the latest message needs no quote.
