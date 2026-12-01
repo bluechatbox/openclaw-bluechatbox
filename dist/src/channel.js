@@ -114,6 +114,19 @@ function presentationButtons(out) {
   }
   return btns.length ? btns.slice(0, 6) : void 0;
 }
+function withChoices(text, buttons) {
+  if (!buttons?.length) return text;
+  const hay = text.toLowerCase();
+  const missing = buttons.filter((b) => {
+    const label = b.label.replace(/…$/, "").toLowerCase().trim();
+    return !(label && hay.includes(label)) && !hay.includes(b.reply.toLowerCase());
+  });
+  if (!missing.length) return text;
+  const lines = missing.map((b) => b.reply.startsWith("/") ? `\u2022 ${b.label}: ${b.reply}` : `\u2022 ${b.label}`);
+  return `${text.trimEnd()}
+
+${lines.join("\n")}`;
+}
 function presentationText(out) {
   const text = String(out?.text ?? "");
   if (!out?.presentation || text.trim()) return text;
@@ -183,7 +196,7 @@ function messageIdOf(r) {
   return r?.message?.id ?? r?.id ?? void 0;
 }
 async function sendWithReply(c, chatId, content, replyTo, signal, buttons) {
-  const parts = splitText(bcbBullets(content));
+  const parts = splitText(bcbBullets(withChoices(content, buttons)));
   let last;
   for (let i = 0; i < parts.length; i++) {
     last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : void 0, signal, i === parts.length - 1 ? buttons : void 0);
@@ -687,5 +700,6 @@ export {
   bluechatboxPlugin,
   dbg,
   presentationButtons,
-  splitText
+  splitText,
+  withChoices
 };

@@ -114,6 +114,19 @@ export function presentationButtons(out: any): Btn[] | undefined {
   }
   return btns.length ? btns.slice(0, 6) : undefined;
 }
+// Notifications and older apps show only the text, so any choice the text doesn't already mention is
+// added as a short list (slash commands with the command, so they can be typed).
+export function withChoices(text: string, buttons?: Btn[]): string {
+  if (!buttons?.length) return text;
+  const hay = text.toLowerCase();
+  const missing = buttons.filter(b => {
+    const label = b.label.replace(/…$/, "").toLowerCase().trim();
+    return !(label && hay.includes(label)) && !hay.includes(b.reply.toLowerCase());
+  });
+  if (!missing.length) return text;
+  const lines = missing.map(b => b.reply.startsWith("/") ? `• ${b.label}: ${b.reply}` : `• ${b.label}`);
+  return `${text.trimEnd()}\n\n${lines.join("\n")}`;
+}
 function presentationText(out: any): string {
   const text = String(out?.text ?? "");
   // The buttons show natively, so the fallback (which lists them as text) is only for an empty message.
@@ -160,7 +173,7 @@ const squash = (t: string) => t.replace(/\s+/g, " ").trim();
 function messageIdOf(r: any): string | undefined { return r?.message?.id ?? r?.id ?? undefined; }
 
 async function sendWithReply(c: BcbClient, chatId: string, content: string, replyTo?: string, signal?: AbortSignal, buttons?: Btn[]) {
-  const parts = splitText(bcbBullets(content));
+  const parts = splitText(bcbBullets(withChoices(content, buttons)));
   let last: any;
   for (let i = 0; i < parts.length; i++) {
     last = await sendOne(c, chatId, parts[i], i === 0 ? replyTo : undefined, signal, i === parts.length - 1 ? buttons : undefined);
