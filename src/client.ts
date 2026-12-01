@@ -7,6 +7,7 @@ export const DEFAULT_BASE = "https://bluechatbox.com";
 
 export type Creds = {
   cursors?: Record<string, number>;
+  reactionsAfter?: number;   // wait_for_messages reactions cursor
   // The owner message being answered, so a crash mid-reply is retried (at most twice) after a restart.
   inflight?: { id: string; tries: number };
   baseUrl: string;

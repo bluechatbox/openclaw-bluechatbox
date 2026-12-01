@@ -4,6 +4,7 @@ import * as inboundSdk from "openclaw/plugin-sdk/channel-inbound";
 import * as routingSdk from "openclaw/plugin-sdk/routing";
 import * as outboundSdk from "openclaw/plugin-sdk/channel-outbound";
 import * as payloadSdk from "openclaw/plugin-sdk/reply-payload";
+import * as systemEventSdk from "openclaw/plugin-sdk/system-event-runtime";
 import { parseAttachments, downloadAttachment, readLocalFile, DEFAULT_MAX_IN_MB } from "./media.js";
 import { BcbClient, loadCreds, saveCreds } from "./client.js";
 import { lastInbound } from "./tools.js";
@@ -292,12 +293,38 @@ export const bluechatboxPlugin: any = {
       let after: Record<string, number> = {};
       let backoff = 1000;
       const typing = new Typing(client, creds.ownerChatId);
+      const noteReaction = async (x: any) => {
+        const user = x?.user ?? {};
+        if (x?.chat_id !== creds.ownerChatId || !x?.message_id || !x?.emoji || user.is_agent) return;
+        if (creds.ownerUserId && String(user.user_id ?? "") !== creds.ownerUserId) return;
+        const S: any = systemEventSdk, R: any = routingSdk;
+        if (typeof S.enqueueRoutedSystemEvent !== "function" || typeof R.resolveAgentRoute !== "function") return;
+        let excerpt = "", own = true;
+        try {
+          const rr: any = await client.call("read_messages", { chat_id: creds.ownerChatId, limit: 100 }, signal);
+          const found = extractMessages(rr).find((y: any) => String(y.id) === String(x.message_id));
+          if (found) {
+            own = !!found.is_ai;
+            const body = parseAttachments(String(found.content ?? "")).text.replace(/\s+/g, " ").trim();
+            excerpt = body ? (body.length > 160 ? body.slice(0, 160) + "…" : body) : "a photo or file";
+          }
+        } catch {}
+        const who = user.name ?? creds.ownerName ?? "Your owner";
+        const what = `${own ? "your" : "their"} message${excerpt ? ` "${excerpt}"` : ""}`;
+        const text = x.action === "removed"
+          ? `BlueChatBox reaction removed: ${who} took back ${x.emoji} on ${what}`
+          : `BlueChatBox reaction added: ${who} reacted ${x.emoji} to ${what}`;
+        const route = R.resolveAgentRoute({ cfg: ctx.cfg, channel: ID, accountId: "default", peer: { kind: "direct", id: creds.ownerChatId } });
+        S.enqueueRoutedSystemEvent(text, { agentId: route.agentId, sessionKey: route.sessionKey },
+          { contextKey: `bluechatbox:reaction:${x.action}:${x.message_id}:${x.emoji}` });
+        dbg("reaction", text);
+      };
       ctx.log?.info?.(`bluechatbox: listening as ${creds.agentName}`);
       // First poll without cursor would replay history; prime cursors by reading once with timeout 0.
       if (creds.cursors && Object.keys(creds.cursors).length) {
         after = { ...creds.cursors }; // resume where we left off; never re-answer handled messages
       } else try {
-        const prime = extractMessages(await client.call("wait_for_messages", { timeout_seconds: 0 }, signal));
+        const prime = extractMessages(await client.call("wait_for_messages", { timeout_seconds: 1 }, signal));
         for (const m of prime) { after[m.chat_id] = Math.max(after[m.chat_id] ?? 0, m.seq ?? 0); }
         creds.cursors = { ...after }; saveCreds(creds);
       } catch { /* ignore */ }
@@ -305,8 +332,16 @@ export const bluechatboxPlugin: any = {
       (async () => {
         while (!signal.aborted) {
           try {
-            const r = await client.call("wait_for_messages", { after_seq_by_chat: after, timeout_seconds: 25 }, signal);
+            const r = await client.call("wait_for_messages", {
+              after_seq_by_chat: after, timeout_seconds: 25, include_reactions: true,
+              ...(typeof creds.reactionsAfter === "number" ? { reactions_after: creds.reactionsAfter } : {}),
+            }, signal);
             backoff = 1000;
+            // Reactions reach the agent as quiet notes on its next turn, the way OpenClaw handles Telegram's.
+            for (const x of (r as any)?.reactions ?? []) { try { await noteReaction(x); } catch (e: any) { ctx.log?.warn?.(`bluechatbox reaction: ${e?.message ?? e}`); } }
+            if (typeof (r as any)?.reactions_after === "number" && (r as any).reactions_after !== creds.reactionsAfter) {
+              creds.reactionsAfter = (r as any).reactions_after; try { saveCreds(creds); } catch {}
+            }
             for (const m of extractMessages(r)) {
               // Move past this message in memory now, but save that to disk only once it's handled: if the
               // gateway stops or crashes while answering, the message is answered after the restart.

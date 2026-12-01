@@ -31,6 +31,9 @@ Replies stream into one message that grows as your agent writes. When your agent
 
 If you didn't have an owner set in OpenClaw before, `connect` lists your BlueChatBox chat as the owner (`commands.ownerAllowFrom`), so owner-only commands such as `/login` work from the app.
 
+## Reactions
+When you react to a message in the chat (👍, ❤️, 👎…), your agent gets a short note about it, the way OpenClaw handles reactions on Telegram. It doesn't reply to the reaction itself; it sees it on its next turn and can take it into account.
+
 ## Voice notes
 Voice notes you send reach your agent as audio files. OpenClaw turns them into text only if a speech-to-text option is set up on the computer running the gateway (a provider such as OpenAI or Groq, or a local tool such as Whisper). Without one, your agent will tell you it received the voice note but can't hear it. See OpenClaw's audio documentation for setup.
 
