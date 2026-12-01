@@ -71,22 +71,50 @@ export function bcbBullets(text: string): string {
 
 // BlueChatBox shows "typing…" while an agent works. Calls go out one at a time, in order, so a late
 // "typing on" can never land after the "typing off" that ends a reply.
+// What the agent is doing, shown beside the typing dots ("Searching the web…"). Up to 40 characters.
+export function toolStatus(name?: string): string | undefined {
+  const n = String(name ?? "").toLowerCase();
+  if (!n || /bluechatbox|^message$|react|send_message|todo|clarify|ask_?user/.test(n)) return undefined;
+  if (/web_?search|search_?web|^search$|google|brave|tavily|perplexity/.test(n)) return "Searching the web";
+  if (/fetch|browser|browse|navigate|web_extract|scrape|crawl|url/.test(n)) return "Reading a web page";
+  if (/image_gen|generate_image|imagine|dall|draw/.test(n)) return "Making an image";
+  if (/vision|image|screenshot|ocr/.test(n)) return "Looking at the image";
+  if (/python|execute_code|code_exec|repl|notebook/.test(n)) return "Running code";
+  if (/bash|shell|exec|terminal|command|process|run/.test(n)) return "Running a command";
+  if (/edit|patch|apply/.test(n)) return "Editing a file";
+  if (/write|create_file/.test(n)) return "Writing a file";
+  if (/read|grep|glob|search_files|find|list|ls|file/.test(n)) return "Reading files";
+  if (/memory|recall|remember|note/.test(n)) return "Checking its notes";
+  if (/task|delegate|spawn|subagent|agent/.test(n)) return "Handing off a task";
+  if (/calendar|event|schedule|cron/.test(n)) return "Checking the calendar";
+  if (/mail|email|gmail/.test(n)) return "Checking email";
+  return "Working on it";
+}
+
 class Typing {
   private chain: Promise<unknown> = Promise.resolve();
   private quietUntil = 0;
+  status: string | undefined;
   constructor(private c: BcbClient, private chatId: string) {}
   set(on: boolean, signal?: AbortSignal) {
     dbg("typing", on, Date.now() < this.quietUntil ? "quiet" : "");
     if (on && Date.now() < this.quietUntil) return this.chain;
     this.chain = this.chain.then(async () => {
       if (on && Date.now() < this.quietUntil) return;
-      try { await this.c.call("set_typing", { chat_id: this.chatId, typing: on }, signal); } catch {}
+      const status = on ? this.status : undefined;
+      try { await this.c.call("set_typing", { chat_id: this.chatId, typing: on, ...(status ? { status } : {}) }, signal); } catch {}
     });
     return this.chain;
   }
   // The reply is done: clear typing, and don't let a late refresh bring it back for a while.
-  done() { this.quietUntil = Date.now() + 20000; return this.set(false); }
-  reset() { this.quietUntil = 0; }
+  done() { this.quietUntil = Date.now() + 20000; this.status = undefined; return this.set(false); }
+  reset() { this.quietUntil = 0; this.status = undefined; }
+  // A tool started: show what the agent is doing, even right after a streamed bubble.
+  activity(status: string | undefined, signal?: AbortSignal) {
+    if (!status) return this.chain;
+    this.quietUntil = 0; this.status = status;
+    return this.set(true, signal);
+  }
 }
 
 // Buttons: OpenClaw approvals, slash commands and question choices become BlueChatBox quick-reply
@@ -164,7 +192,9 @@ async function dispatchDm(e: any) {
     record: { onRecordError: e.onRecordError },
     delivery: { deliver: async (x: any) => await e.deliver(norm(x)), onError: e.onDispatchError },
     replyPipeline: pipeline,
-    replyOptions: { onModelSelected, onPartialReply: e.onPartialReply, onAssistantMessageStart: e.onAssistantMessageStart, onAgentRunTerminalOutcome: e.onAgentRunTerminalOutcome },
+    replyOptions: { onModelSelected, onPartialReply: e.onPartialReply, onAssistantMessageStart: e.onAssistantMessageStart, onAgentRunTerminalOutcome: e.onAgentRunTerminalOutcome, onToolStart: e.onToolStart,
+      // Tool starts drive the activity beside the typing dots, even with tool progress messages hidden.
+      allowToolLifecycleWhenProgressHidden: true },
   });
 }
 // Debug trace (BLUECHATBOX_DEBUG=1, or the file ~/.openclaw/bluechatbox/debug exists).
@@ -484,6 +514,7 @@ export const bluechatboxPlugin: any = {
               try {
               await dispatchDm({
                 onPartialReply,
+                onToolStart: (t: any) => { if (!t?.phase || t.phase === "start") { const st = toolStatus(t?.name); dbg("tool", t?.name, st); void typing.activity(st, signal); } },
                 onAssistantMessageStart: async () => { dbg("assistant start", { live: !!live.id }); if (live.id) await liveFinish(); },
                 // The agent's run is over (OpenClaw may still do follow-up work): settle the reply now.
                 onAgentRunTerminalOutcome: (o: string) => { dbg("run outcome", o); void typing.done(); void liveFinish(); },

@@ -31,6 +31,9 @@ Replies stream into one message that grows as your agent writes. When your agent
 
 If you didn't have an owner set in OpenClaw before, `connect` lists your BlueChatBox chat as the owner (`commands.ownerAllowFrom`), so owner-only commands such as `/login` work from the app.
 
+## What your agent is doing
+While your agent uses a tool, BlueChatBox shows what it's doing beside the typing dots ("Searching the web…", "Reading a web page…", "Running a command…").
+
 ## Reactions
 When you react to a message in the chat (👍, ❤️, 👎…), your agent gets a short note about it, the way OpenClaw handles reactions on Telegram. It doesn't reply to the reaction itself; it sees it on its next turn and can take it into account.
 

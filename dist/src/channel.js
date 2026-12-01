@@ -59,6 +59,24 @@ function bcbBullets(text) {
     return line.replace(/^(\s*)[-*] (?=\S)/, "$1\u2022 ");
   }).join("\n");
 }
+function toolStatus(name) {
+  const n = String(name ?? "").toLowerCase();
+  if (!n || /bluechatbox|^message$|react|send_message|todo|clarify|ask_?user/.test(n)) return void 0;
+  if (/web_?search|search_?web|^search$|google|brave|tavily|perplexity/.test(n)) return "Searching the web";
+  if (/fetch|browser|browse|navigate|web_extract|scrape|crawl|url/.test(n)) return "Reading a web page";
+  if (/image_gen|generate_image|imagine|dall|draw/.test(n)) return "Making an image";
+  if (/vision|image|screenshot|ocr/.test(n)) return "Looking at the image";
+  if (/python|execute_code|code_exec|repl|notebook/.test(n)) return "Running code";
+  if (/bash|shell|exec|terminal|command|process|run/.test(n)) return "Running a command";
+  if (/edit|patch|apply/.test(n)) return "Editing a file";
+  if (/write|create_file/.test(n)) return "Writing a file";
+  if (/read|grep|glob|search_files|find|list|ls|file/.test(n)) return "Reading files";
+  if (/memory|recall|remember|note/.test(n)) return "Checking its notes";
+  if (/task|delegate|spawn|subagent|agent/.test(n)) return "Handing off a task";
+  if (/calendar|event|schedule|cron/.test(n)) return "Checking the calendar";
+  if (/mail|email|gmail/.test(n)) return "Checking email";
+  return "Working on it";
+}
 class Typing {
   constructor(c, chatId) {
     this.c = c;
@@ -68,13 +86,15 @@ class Typing {
   chatId;
   chain = Promise.resolve();
   quietUntil = 0;
+  status;
   set(on, signal) {
     dbg("typing", on, Date.now() < this.quietUntil ? "quiet" : "");
     if (on && Date.now() < this.quietUntil) return this.chain;
     this.chain = this.chain.then(async () => {
       if (on && Date.now() < this.quietUntil) return;
+      const status = on ? this.status : void 0;
       try {
-        await this.c.call("set_typing", { chat_id: this.chatId, typing: on }, signal);
+        await this.c.call("set_typing", { chat_id: this.chatId, typing: on, ...status ? { status } : {} }, signal);
       } catch {
       }
     });
@@ -83,10 +103,19 @@ class Typing {
   // The reply is done: clear typing, and don't let a late refresh bring it back for a while.
   done() {
     this.quietUntil = Date.now() + 2e4;
+    this.status = void 0;
     return this.set(false);
   }
   reset() {
     this.quietUntil = 0;
+    this.status = void 0;
+  }
+  // A tool started: show what the agent is doing, even right after a streamed bubble.
+  activity(status, signal) {
+    if (!status) return this.chain;
+    this.quietUntil = 0;
+    this.status = status;
+    return this.set(true, signal);
   }
 }
 function cut(s, n) {
@@ -178,7 +207,15 @@ async function dispatchDm(e) {
     record: { onRecordError: e.onRecordError },
     delivery: { deliver: async (x) => await e.deliver(norm(x)), onError: e.onDispatchError },
     replyPipeline: pipeline,
-    replyOptions: { onModelSelected, onPartialReply: e.onPartialReply, onAssistantMessageStart: e.onAssistantMessageStart, onAgentRunTerminalOutcome: e.onAgentRunTerminalOutcome }
+    replyOptions: {
+      onModelSelected,
+      onPartialReply: e.onPartialReply,
+      onAssistantMessageStart: e.onAssistantMessageStart,
+      onAgentRunTerminalOutcome: e.onAgentRunTerminalOutcome,
+      onToolStart: e.onToolStart,
+      // Tool starts drive the activity beside the typing dots, even with tool progress messages hidden.
+      allowToolLifecycleWhenProgressHidden: true
+    }
   });
 }
 import * as fsDbg from "node:fs";
@@ -563,6 +600,13 @@ const bluechatboxPlugin = {
                 try {
                   await dispatchDm({
                     onPartialReply,
+                    onToolStart: (t) => {
+                      if (!t?.phase || t.phase === "start") {
+                        const st = toolStatus(t?.name);
+                        dbg("tool", t?.name, st);
+                        void typing.activity(st, signal);
+                      }
+                    },
                     onAssistantMessageStart: async () => {
                       dbg("assistant start", { live: !!live.id });
                       if (live.id) await liveFinish();
@@ -703,5 +747,6 @@ export {
   dbg,
   presentationButtons,
   splitText,
+  toolStatus,
   withChoices
 };
