@@ -184,6 +184,26 @@ async function autoTitle(client, chatId, text) {
   } catch {
   }
 }
+function newTaskId() {
+  return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+}
+async function taskTitle(text) {
+  const llm = side.runtime?.llm;
+  if (typeof llm?.complete !== "function" || !String(text ?? "").trim()) return void 0;
+  try {
+    const prompt = `Name the task this message asks for in 2 to 6 words, starting with a verb (for example "Compare travel strollers"). Reply with the name only: no quotes, no trailing punctuation, in the message's language.
+
+Message: "${cut(text, 600)}"`;
+    const r = await Promise.race([
+      llm.complete({ messages: [{ role: "user", content: prompt }], maxTokens: 24, purpose: "Name a BlueChatBox task card" }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 1e4))
+    ]);
+    const t = String(r?.text ?? "").split("\n")[0].replace(/^["'“”*#\s]+|["'“”*.\s]+$/g, "").trim();
+    return t ? cut(t, 60) : void 0;
+  } catch {
+    return void 0;
+  }
+}
 async function startSideChat(client, fromChat, title, first, question, send) {
   if (!side.on) return { success: false, error: "Side chats aren't available for this BlueChatBox account yet." };
   title = cut(title, 60);
@@ -319,6 +339,7 @@ export {
   jobOwnerChat,
   jobsInChat,
   needsTitle,
+  newTaskId,
   noteBranch,
   persist,
   refreshChats,
@@ -328,6 +349,7 @@ export {
   side,
   startSideChat,
   takeContext,
+  taskTitle,
   threadSessionKey,
   titleFrom
 };

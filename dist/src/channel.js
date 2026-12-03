@@ -12,7 +12,7 @@ import { bluechatboxActions } from "./actions.js";
 import * as sc from "./sidechats.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.5.1";
+const PLUGIN_VERSION = "0.6.0";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -212,6 +212,7 @@ async function dispatchDm(e) {
     delivery: { deliver: async (x) => await e.deliver(norm(x)), onError: e.onDispatchError },
     replyPipeline: pipeline,
     replyOptions: {
+      ...e.abortSignal ? { abortSignal: e.abortSignal } : {},
       onModelSelected,
       onPartialReply: e.onPartialReply,
       onAssistantMessageStart: e.onAssistantMessageStart,
@@ -397,15 +398,45 @@ const bluechatboxPlugin = {
       const maxIn = (cfgMb > 0 ? cfgMb : DEFAULT_MAX_IN_MB) * 1024 * 1024;
       let after = {};
       let backoff = 1e3;
+      let tasksOn = false;
+      const running = /* @__PURE__ */ new Map();
+      const cardText = (t, status) => {
+        if (status === "running") return `\u23F3 Working on: ${t.title}`;
+        const mins = Math.max(1, Math.round((Date.now() - t.started) / 6e4));
+        return `${{ done: "\u2713 Done", stopped: "\u25A0 Stopped", failed: "\u2715 Failed" }[status] ?? "\u2713 Done"}: ${t.title} \xB7 ${mins} min`;
+      };
+      const cardTask = (t, status) => ({
+        id: t.id,
+        title: t.title,
+        status,
+        started_at: new Date(t.started).toISOString(),
+        ...status === "running" && t.step ? { step: t.step } : {}
+      });
+      const editCard = async (t, status) => {
+        if (!t.card) return;
+        try {
+          await client.call("edit_message", { message_id: t.card, content: cardText(t, status), task: cardTask(t, status) });
+        } catch (e) {
+          dbg("task card update", String(e?.message ?? e));
+        }
+      };
+      const stopTask = async (t) => {
+        dbg("stop task", { id: t.id, done: t.done, ended: t.ended });
+        if (t.stopped || t.done || t.ended) return;
+        t.stopped = true;
+        t.abort.abort();
+        await editCard(t, "stopped");
+      };
       sc.side.mainChatId = creds.ownerChatId;
       try {
         const who = await client.call("whoami", {}, signal);
         sc.side.on = !!who?.features?.side_chats;
+        tasksOn = !!who?.features?.long_tasks;
         if (sc.side.on) await sc.refreshChats(client, signal);
       } catch {
       }
       try {
-        await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: false, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal);
+        await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: true, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal);
       } catch {
       }
       const noteReaction = async (x) => {
@@ -517,6 +548,7 @@ const bluechatboxPlugin = {
           sc.side.chats.set(chatId, c);
           if (!s.renamed.includes(chatId)) s.renamed.push(chatId);
         } else if (kind === "chat.deleted" && chatId) {
+          for (const t of running.values()) if (t.chat === chatId) await stopTask(t);
           const jobs = await sc.jobsInChat(chatId);
           sc.side.chats.delete(chatId);
           delete s.context[chatId];
@@ -524,6 +556,10 @@ const bluechatboxPlugin = {
           await endSession(chatId);
           for (const j of jobs) await jobAction("job.pause", String(j.id), void 0, j.name);
           sc.side.jobsForce = true;
+        } else if (kind === "task.stop") {
+          const mid = String(ev.message_id ?? ""), tid = String(ev.task_id ?? "");
+          for (const t of running.values()) if (mid && t.card === mid || tid && t.id === tid) await stopTask(t);
+          return;
         } else if (kind === "chat.cleared" && chatId) {
           await endSession(chatId);
         } else if (kind === "settings.changed") {
@@ -645,6 +681,20 @@ const bluechatboxPlugin = {
                 }
                 if (!text && items.length === 0) continue;
                 const typing = new Typing(client, chatId);
+                const task = {
+                  id: sc.newTaskId(),
+                  chat: chatId,
+                  started: Date.now(),
+                  title: sc.titleFrom(text) ?? "Your request",
+                  card: void 0,
+                  step: "",
+                  sent: "",
+                  stopped: false,
+                  done: false,
+                  failed: false,
+                  abort: new AbortController(),
+                  lastOut: 0
+                };
                 const inputs = [];
                 const problems = [];
                 for (const a of items) {
@@ -768,6 +818,7 @@ const bluechatboxPlugin = {
                   for (const part of rest) await sendText(part);
                 };
                 const onPartialReply = async (p) => {
+                  if (task.stopped) return;
                   const t = bcbBullets(String(p?.text ?? "")).trimEnd();
                   dbg("partial", t.length);
                   if (!t.trim()) return;
@@ -777,6 +828,7 @@ const bluechatboxPlugin = {
                 };
                 let replied = false;
                 const sendText = async (t, buttons, streaming = false) => {
+                  task.lastOut = Date.now();
                   const target = replied ? void 0 : await replyTarget();
                   replied = true;
                   return await sendWithReply(client, chatId, t, target, void 0, buttons, streaming);
@@ -791,6 +843,59 @@ const bluechatboxPlugin = {
                     return void 0;
                   }
                 })();
+                const cardRunner = tasksOn ? (async () => {
+                  const until = async (ms) => {
+                    const end = Date.now() + ms;
+                    while (!task.done && Date.now() < end) await new Promise((r2) => setTimeout(r2, 500));
+                  };
+                  await until(2e4);
+                  while (!task.done && (live.id || Date.now() - task.lastOut < 8e3)) await until(2e3);
+                  if (task.done || signal.aborted) return;
+                  task.title = await sc.taskTitle(text) ?? task.title;
+                  if (task.done) return;
+                  try {
+                    const r2 = await client.call("send_message", { chat_id: chatId, content: cardText(task, "running"), task: cardTask(task, "running") }, signal);
+                    task.card = messageIdOf(r2);
+                    task.sent = task.step;
+                  } catch (e) {
+                    dbg("task card", String(e?.message ?? e));
+                    return;
+                  }
+                  running.set(task.id, task);
+                  const stops = (async () => {
+                    while (!task.done && !signal.aborted) {
+                      try {
+                        const chats = [creds.ownerChatId, ...sc.side.chats.keys()];
+                        const r2 = await client.call("wait_for_messages", {
+                          after_seq_by_chat: Object.fromEntries(chats.map((c) => [c, 2147483647])),
+                          timeout_seconds: 8,
+                          include_chat_events: true,
+                          ...typeof sc.saved().eventsAfter === "number" ? { chat_events_after: sc.saved().eventsAfter } : {}
+                        }, signal);
+                        for (const ev of r2?.chat_events ?? []) {
+                          try {
+                            await onChatEvent(ev);
+                          } catch {
+                          }
+                        }
+                        if (typeof r2?.chat_events_after === "number") {
+                          sc.saved().eventsAfter = r2.chat_events_after;
+                          sc.persist();
+                        }
+                      } catch {
+                      }
+                      await until(1500);
+                    }
+                  })();
+                  while (!task.done && !task.stopped) {
+                    await until(5e3);
+                    if (!task.done && !task.stopped && task.step !== task.sent) {
+                      task.sent = task.step;
+                      await editCard(task, "running");
+                    }
+                  }
+                  await stops;
+                })() : Promise.resolve();
                 try {
                   await dispatchDm({
                     onPartialReply,
@@ -798,9 +903,11 @@ const bluechatboxPlugin = {
                       if (!t?.phase || t.phase === "start") {
                         const st = toolStatus(t?.name);
                         dbg("tool", t?.name, st);
+                        if (st) task.step = st;
                         void typing.activity(st, signal);
                       }
                     },
+                    abortSignal: task.abort.signal,
                     onAssistantMessageStart: async () => {
                       dbg("assistant start", { live: !!live.id });
                       if (live.id) await liveFinish();
@@ -808,6 +915,8 @@ const bluechatboxPlugin = {
                     // The agent's run is over (OpenClaw may still do follow-up work): settle the reply now.
                     onAgentRunTerminalOutcome: (o) => {
                       dbg("run outcome", o);
+                      task.ended = true;
+                      if (o === "failed") task.failed = true;
                       void typing.done();
                       void liveFinish();
                     },
@@ -830,6 +939,11 @@ const bluechatboxPlugin = {
                     inboundAccessAuthorized: true,
                     assertAuthority: () => signal.throwIfAborted(),
                     deliver: async (out) => {
+                      if (task.stopped) {
+                        dbg("muted after stop");
+                        return;
+                      }
+                      task.lastOut = Date.now();
                       try {
                         await (async () => {
                           dbg("deliver", { text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
@@ -899,11 +1013,20 @@ ${body}`;
                     onRecordError: (e) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
                     onDispatchError: (e) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`)
                   });
+                } catch (e) {
+                  task.failed = true;
+                  throw e;
                 } finally {
                   clearInterval(typingTimer);
-                  await liveFinish();
-                  await finishStream();
+                  if (!task.stopped) {
+                    await liveFinish();
+                    await finishStream();
+                  }
                   await typing.done();
+                  task.done = true;
+                  await cardRunner;
+                  running.delete(task.id);
+                  if (task.card && !task.stopped) await editCard(task, task.failed ? "failed" : "done");
                 }
               } finally {
                 if (signal.aborted) {

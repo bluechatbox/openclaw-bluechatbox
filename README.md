@@ -47,6 +47,9 @@ Your agent can work with your chat the way you can:
 
 To turn any of the tools off, add its name to `tools.deny` in your OpenClaw config, for example `bluechatbox_set_avatar`.
 
+## Long tasks
+When a reply takes a while (searching, reading pages, running tools), a task card appears in the chat after about 20 seconds: what it's working on, what the agent is doing right now, the time, and a Stop button. Stop cancels the agent's run, and nothing more from that request is posted; deleting the chat stops it too. When the reply is ready, the card shrinks to one line ("✓ Done · 2 min") and the answer arrives as usual. With an API key set up, the card's title comes from one short call to your agent's model; otherwise it's the opening words of your message.
+
 ## Side chats
 When BlueChatBox offers side chats on your account (a New Chat button in your agent's chat), you can have several chats with your agent, one per topic. Each side chat is its own OpenClaw session.
 - Start one from the chat header, or long-press a message and choose "Continue in new chat": your agent gets that message as the new chat's context.

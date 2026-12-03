@@ -13,7 +13,7 @@ import * as sc from "./sidechats.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.5.1";
+const PLUGIN_VERSION = "0.6.0";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -197,7 +197,7 @@ async function dispatchDm(e: any) {
     record: { onRecordError: e.onRecordError },
     delivery: { deliver: async (x: any) => await e.deliver(norm(x)), onError: e.onDispatchError },
     replyPipeline: pipeline,
-    replyOptions: { onModelSelected, onPartialReply: e.onPartialReply, onAssistantMessageStart: e.onAssistantMessageStart, onAgentRunTerminalOutcome: e.onAgentRunTerminalOutcome, onToolStart: e.onToolStart,
+    replyOptions: { ...(e.abortSignal ? { abortSignal: e.abortSignal } : {}), onModelSelected, onPartialReply: e.onPartialReply, onAssistantMessageStart: e.onAssistantMessageStart, onAgentRunTerminalOutcome: e.onAgentRunTerminalOutcome, onToolStart: e.onToolStart,
       // Tool starts drive the activity beside the typing dots, even with tool progress messages hidden.
       allowToolLifecycleWhenProgressHidden: true },
   });
@@ -369,15 +369,37 @@ export const bluechatboxPlugin: any = {
       const maxIn = (cfgMb > 0 ? cfgMb : DEFAULT_MAX_IN_MB) * 1024 * 1024;
       let after: Record<string, number> = {};
       let backoff = 1000;
+      // Long tasks (BlueChatBox's long_tasks switch): a reply still running after 20 s gets a task card.
+      let tasksOn = false;
+      const running = new Map<string, any>();   // task id -> the running reply and its card
+      const cardText = (t: any, status: string) => {
+        if (status === "running") return `⏳ Working on: ${t.title}`;
+        const mins = Math.max(1, Math.round((Date.now() - t.started) / 60000));
+        return `${({ done: "✓ Done", stopped: "■ Stopped", failed: "✕ Failed" } as any)[status] ?? "✓ Done"}: ${t.title} · ${mins} min`;
+      };
+      const cardTask = (t: any, status: string) => ({ id: t.id, title: t.title, status, started_at: new Date(t.started).toISOString(),
+        ...(status === "running" && t.step ? { step: t.step } : {}) });
+      const editCard = async (t: any, status: string) => {
+        if (!t.card) return;
+        try { await client.call("edit_message", { message_id: t.card, content: cardText(t, status), task: cardTask(t, status) }); }
+        catch (e: any) { dbg("task card update", String(e?.message ?? e)); }
+      };
+      const stopTask = async (t: any) => {
+        dbg("stop task", { id: t.id, done: t.done, ended: t.ended });
+        if (t.stopped || t.done || t.ended) return;   // too late: the run already finished
+        t.stopped = true; t.abort.abort();
+        await editCard(t, "stopped");
+      };
       // Side chats (BlueChatBox's side_chats switch): each chat with the owner is its own session.
       sc.side.mainChatId = creds.ownerChatId;
       try {
         const who: any = await client.call("whoami", {}, signal);
         sc.side.on = !!who?.features?.side_chats;
+        tasksOn = !!who?.features?.long_tasks;
         if (sc.side.on) await sc.refreshChats(client, signal);
       } catch {}
       // Tell BlueChatBox which newer features this plugin handles, so the owner's apps offer them.
-      try { await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: false, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal); } catch {}
+      try { await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: true, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal); } catch {}
       const noteReaction = async (x: any) => {
         const user = x?.user ?? {};
         if (!sc.isOwnerChat(x?.chat_id) || !x?.message_id || !x?.emoji || user.is_agent) return;
@@ -462,12 +484,17 @@ export const bluechatboxPlugin: any = {
           c.title = ev.title ?? ""; sc.side.chats.set(chatId, c);
           if (!s.renamed.includes(chatId)) s.renamed.push(chatId);
         } else if (kind === "chat.deleted" && chatId) {
+          for (const t of running.values()) if (t.chat === chatId) await stopTask(t);   // its work stops with it
           const jobs = await sc.jobsInChat(chatId);
           sc.side.chats.delete(chatId); delete s.context[chatId];
           for (const [k, v] of Object.entries(s.asks)) if (v?.chat === chatId) delete s.asks[k];
           await endSession(chatId);
           for (const j of jobs) await jobAction("job.pause", String(j.id), undefined, j.name);
           sc.side.jobsForce = true;
+        } else if (kind === "task.stop") {
+          const mid = String(ev.message_id ?? ""), tid = String(ev.task_id ?? "");
+          for (const t of running.values()) if ((mid && t.card === mid) || (tid && t.id === tid)) await stopTask(t);
+          return;
         } else if (kind === "chat.cleared" && chatId) {
           await endSession(chatId);
         } else if (kind === "settings.changed") {
@@ -551,6 +578,8 @@ export const bluechatboxPlugin: any = {
               if (answered && sc.saved().asks[answered]) { text = await sc.answerAsk(client, m, answered); items = []; }
               if (!text && items.length === 0) continue;
               const typing = new Typing(client, chatId);
+              const task: any = { id: sc.newTaskId(), chat: chatId, started: Date.now(), title: sc.titleFrom(text) ?? "Your request",
+                card: undefined, step: "", sent: "", stopped: false, done: false, failed: false, abort: new AbortController(), lastOut: 0 };
               const inputs: any[] = [];
               const problems: string[] = [];
               for (const a of items) {
@@ -637,6 +666,7 @@ export const bluechatboxPlugin: any = {
                 for (const part of rest) await sendText(part);
               };
               const onPartialReply = async (p: any) => {
+                if (task.stopped) return;   // Stop was tapped: nothing more from this request
                 const t = bcbBullets(String(p?.text ?? "")).trimEnd();
                 dbg("partial", t.length);
                 if (!t.trim()) return;
@@ -647,6 +677,7 @@ export const bluechatboxPlugin: any = {
               };
               let replied = false;
               const sendText = async (t: string, buttons?: Btn[], streaming = false) => {
+                task.lastOut = Date.now();
                 const target = replied ? undefined : await replyTarget();
                 replied = true;
                 return await sendWithReply(client, chatId, t, target, undefined, buttons, streaming);
@@ -661,13 +692,49 @@ export const bluechatboxPlugin: any = {
                   return newer ? id : undefined;
                 } catch { return undefined; }
               })();
+              // The task card: posted once the reply has run 20 s (not while an answer is streaming in), kept
+              // current every 5 s, and ended when the reply is done. While it shows, a light second poll picks
+              // up Stop (the main loop is busy with this reply).
+              const cardRunner = tasksOn ? (async () => {
+                const until = async (ms: number) => { const end = Date.now() + ms; while (!task.done && Date.now() < end) await new Promise(r => setTimeout(r, 500)); };
+                await until(20000);
+                while (!task.done && (live.id || Date.now() - task.lastOut < 8000)) await until(2000);
+                if (task.done || signal.aborted) return;
+                task.title = (await sc.taskTitle(text)) ?? task.title;
+                if (task.done) return;
+                try {
+                  const r: any = await client.call("send_message", { chat_id: chatId, content: cardText(task, "running"), task: cardTask(task, "running") }, signal);
+                  task.card = messageIdOf(r); task.sent = task.step;
+                } catch (e: any) { dbg("task card", String(e?.message ?? e)); return; }
+                running.set(task.id, task);
+                const stops = (async () => {
+                  while (!task.done && !signal.aborted) {
+                    try {
+                      const chats = [creds.ownerChatId, ...sc.side.chats.keys()];
+                      const r: any = await client.call("wait_for_messages", {
+                        after_seq_by_chat: Object.fromEntries(chats.map(c => [c, 2147483647])), timeout_seconds: 8, include_chat_events: true,
+                        ...(typeof sc.saved().eventsAfter === "number" ? { chat_events_after: sc.saved().eventsAfter } : {}),
+                      }, signal);
+                      for (const ev of r?.chat_events ?? []) { try { await onChatEvent(ev); } catch {} }
+                      if (typeof r?.chat_events_after === "number") { sc.saved().eventsAfter = r.chat_events_after; sc.persist(); }
+                    } catch {}
+                    await until(1500);
+                  }
+                })();
+                while (!task.done && !task.stopped) {
+                  await until(5000);
+                  if (!task.done && !task.stopped && task.step !== task.sent) { task.sent = task.step; await editCard(task, "running"); }
+                }
+                await stops;
+              })() : Promise.resolve();
               try {
               await dispatchDm({
                 onPartialReply,
-                onToolStart: (t: any) => { if (!t?.phase || t.phase === "start") { const st = toolStatus(t?.name); dbg("tool", t?.name, st); void typing.activity(st, signal); } },
+                onToolStart: (t: any) => { if (!t?.phase || t.phase === "start") { const st = toolStatus(t?.name); dbg("tool", t?.name, st); if (st) task.step = st; void typing.activity(st, signal); } },
+                abortSignal: task.abort.signal,
                 onAssistantMessageStart: async () => { dbg("assistant start", { live: !!live.id }); if (live.id) await liveFinish(); },
                 // The agent's run is over (OpenClaw may still do follow-up work): settle the reply now.
-                onAgentRunTerminalOutcome: (o: string) => { dbg("run outcome", o); void typing.done(); void liveFinish(); },
+                onAgentRunTerminalOutcome: (o: string) => { dbg("run outcome", o); task.ended = true; if (o === "failed") task.failed = true; void typing.done(); void liveFinish(); },
                 channelIngress: "unsupported",
                 cfg: ctx.cfg, channel: ID, channelLabel: "BlueChatBox", accountId: "default",
                 peer: { kind: "direct", id: creds.ownerChatId }, senderId: creds.ownerChatId,
@@ -678,7 +745,7 @@ export const bluechatboxPlugin: any = {
                 ...(inputs.length ? { channelRuntime: { inbound: { buildContext: (p: any) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {}),
                 commandAuthorized: true, inboundAccessAuthorized: true,
                 assertAuthority: () => signal.throwIfAborted(),
-                deliver: async (out: any) => { try { await (async () => {
+                deliver: async (out: any) => { if (task.stopped) { dbg("muted after stop"); return; } task.lastOut = Date.now(); try { await (async () => {
                   dbg("deliver", { text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
                   const buttons = presentationButtons(out);
                   const t = buttons ? presentationText(out) : (out.text ?? "");
@@ -725,7 +792,14 @@ export const bluechatboxPlugin: any = {
                 onRecordError: (e: any) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
                 onDispatchError: (e: any) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`),
               } as any);
-              } finally { clearInterval(typingTimer); await liveFinish(); await finishStream(); await typing.done(); }
+              } catch (e: any) { task.failed = true; throw e; }
+              finally {
+                clearInterval(typingTimer);
+                if (!task.stopped) { await liveFinish(); await finishStream(); }
+                await typing.done();
+                task.done = true; await cardRunner; running.delete(task.id);
+                if (task.card && !task.stopped) await editCard(task, task.failed ? "failed" : "done");
+              }
               } finally {
                 if (signal.aborted) {
                   // Stopped mid-reply (a gateway restart): leave the cursor on disk where it was so this

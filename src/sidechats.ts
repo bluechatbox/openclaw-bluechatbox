@@ -168,6 +168,23 @@ export async function autoTitle(client: BcbClient, chatId: string, text: string)
   try { await client.call("set_chat_title", { chat_id: chatId, title: title.slice(0, 60) }); c.title = title; } catch {}
 }
 
+export function newTaskId(): string { return Math.random().toString(36).slice(2, 10) + Date.now().toString(36); }
+
+// A short task name for a long reply's card ("Compare travel strollers"), from the agent's model when allowed.
+export async function taskTitle(text: string): Promise<string | undefined> {
+  const llm = side.runtime?.llm;
+  if (typeof llm?.complete !== "function" || !String(text ?? "").trim()) return undefined;
+  try {
+    const prompt = `Name the task this message asks for in 2 to 6 words, starting with a verb (for example "Compare travel strollers"). Reply with the name only: no quotes, no trailing punctuation, in the message's language.\n\nMessage: "${cut(text, 600)}"`;
+    const r: any = await Promise.race([
+      llm.complete({ messages: [{ role: "user", content: prompt }], maxTokens: 24, purpose: "Name a BlueChatBox task card" }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 10000)),
+    ]);
+    const t = String(r?.text ?? "").split("\n")[0].replace(/^["'“”*#\s]+|["'“”*.\s]+$/g, "").trim();
+    return t ? cut(t, 60) : undefined;
+  } catch { return undefined; }
+}
+
 // The agent wants a chat of its own for a topic: start it, or first ask the owner with buttons.
 export async function startSideChat(client: BcbClient, fromChat: string, title: string, first: string, question?: string, send?: (chat: string, text: string, buttons: any[]) => Promise<string | undefined>) {
   if (!side.on) return { success: false, error: "Side chats aren't available for this BlueChatBox account yet." };
