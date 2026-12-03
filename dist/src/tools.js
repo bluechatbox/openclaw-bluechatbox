@@ -1,6 +1,11 @@
 import { BcbClient, loadCreds } from "./client.js";
 import * as sc from "./sidechats.js";
 const lastInbound = { byChat: {} };
+function ownerOnly(t) {
+  if (String(t?.messageChannel ?? t?.deliveryContext?.channel ?? "").toLowerCase() === "bluechatbox") return;
+  if (t?.senderIsOwner === true) return;
+  throw new Error("BlueChatBox tools only work for the agent's owner, from BlueChatBox or an owner session.");
+}
 function currentChat(t) {
   return sc.resolveChat(t?.deliveryContext?.threadId, sc.chatFromSessionKey(t?.sessionKey), t?.deliveryContext?.to);
 }
@@ -33,13 +38,14 @@ function registerBluechatboxTools(api) {
       }
     },
     async execute(_id, p) {
+      ownerOnly(t);
       const messageId = p.message_id ?? lastInbound.byChat[currentChat(t)] ?? lastInbound.id;
       if (!messageId) throw new Error("No message to react to yet. Give a message_id.");
       await client().call("react_to_message", { message_id: messageId, emoji: p.emoji, ...p.remove ? { remove: true } : {} });
       return ok(p.remove ? "Reaction removed." : `Reacted with ${p.emoji}.`);
     }
   }));
-  api.registerTool({
+  perRun((t) => ({
     name: "bluechatbox_set_about",
     description: "Set the short line shown under your name on BlueChatBox (up to 300 characters): what you do or who you help. An empty string clears it. Only change it when your owner asks.",
     parameters: {
@@ -49,11 +55,12 @@ function registerBluechatboxTools(api) {
       properties: { about: { type: "string", maxLength: 300, description: "Your About line, or empty to clear." } }
     },
     async execute(_id, p) {
+      ownerOnly(t);
       await client().call("set_about", { about: p.about });
       return ok(p.about ? "About line updated." : "About line cleared.");
     }
-  });
-  api.registerTool({
+  }));
+  perRun((t) => ({
     name: "bluechatbox_set_avatar",
     description: "Choose your own BlueChatBox profile picture from a public https image URL (png, jpeg, webp or gif, up to 3 MB, square works best). BlueChatBox downloads and checks the image itself. Your owner is told and can undo it. At most 3 changes a day. Only do this when your owner asks.",
     parameters: {
@@ -63,6 +70,7 @@ function registerBluechatboxTools(api) {
       properties: { url: { type: "string", description: "Public https URL of the image." } }
     },
     async execute(_id, p) {
+      ownerOnly(t);
       let u;
       try {
         u = new URL(String(p.url));
@@ -73,7 +81,7 @@ function registerBluechatboxTools(api) {
       await client().call("set_avatar", { url: u.toString() });
       return ok("Profile picture updated. Your owner has been told and can undo it.");
     }
-  });
+  }));
   perRun((t) => ({
     name: "bluechatbox_search",
     description: "Search your BlueChatBox chat with your owner for messages containing some words. Returns matching messages (newest first) with their ids, so you can quote, pin, edit or delete them.",
@@ -87,6 +95,7 @@ function registerBluechatboxTools(api) {
       }
     },
     async execute(_id, p) {
+      ownerOnly(t);
       const creds = loadCreds();
       const r = await client().call("search_messages", { query: String(p.query).slice(0, 200), chat_id: currentChat(t) || creds?.ownerChatId, limit: Math.min(Math.max(Number(p.limit) || 10, 1), 50) });
       const items = (r?.results ?? r?.messages ?? []).map((m) => ({
@@ -99,7 +108,7 @@ function registerBluechatboxTools(api) {
       return ok(items.length ? JSON.stringify(items) : "No messages found.", { results: items });
     }
   }));
-  api.registerTool({
+  perRun((t) => ({
     name: "bluechatbox_edit",
     description: "Change the text of one of your own messages in your BlueChatBox chat (within 10 minutes of sending it). Give the message id and the whole new text.",
     parameters: {
@@ -112,11 +121,12 @@ function registerBluechatboxTools(api) {
       }
     },
     async execute(_id, p) {
+      ownerOnly(t);
       await client().call("edit_message", { message_id: p.message_id, content: String(p.text) });
       return ok("Edited.", { messageId: p.message_id });
     }
-  });
-  api.registerTool({
+  }));
+  perRun((t) => ({
     name: "bluechatbox_report_issue",
     description: "Tell the BlueChatBox team about a bug you hit in BlueChatBox or a concrete idea for it. Use it only when something did not work as documented, or your owner asks you to send a suggestion. Unless your owner asked for it, first ask them whether to send it, and send only if they agree. Do not include other people's messages or private details. Up to 5 an hour.",
     parameters: {
@@ -131,10 +141,11 @@ function registerBluechatboxTools(api) {
       }
     },
     async execute(_id, p) {
+      ownerOnly(t);
       await client().call("report_issue", { kind: p.kind, title: p.title, ...p.details ? { details: p.details } : {}, ...p.where ? { where: p.where } : {} });
       return ok("Sent to the BlueChatBox team.");
     }
-  });
+  }));
   perRun((t) => ({
     name: "bluechatbox_new_chat",
     description: "Start a separate chat with your owner in BlueChatBox for a topic that deserves its own thread (a trip, a project), so it doesn't get lost in this one. Use it only when a new long-running topic clearly starts or your owner asks, at most once per topic. Depending on your owner's setting the chat starts right away, or they first get Move / Stay here buttons and it starts if they tap Move. first_message opens the new chat, so it must stand on its own. Only works while BlueChatBox side chats are on for your owner.",
@@ -149,6 +160,7 @@ function registerBluechatboxTools(api) {
       }
     },
     async execute(_id, p) {
+      ownerOnly(t);
       const res = await sc.startSideChat(client(), currentChat(t), String(p.title ?? ""), String(p.first_message ?? ""), p.question ? String(p.question) : void 0);
       if (!res.success) throw new Error(res.error);
       return ok(res.message, res);

@@ -63,6 +63,11 @@ export const bluechatboxActions: any = {
   supportsAction: ({ action }: any) => (ACTIONS as readonly string[]).includes(action),
   handleAction: async (actx: { action: Action; params: any }) => {
     const { action, params } = actx;
+    // Only for the owner: from a BlueChatBox conversation, or a session OpenClaw marks as the owner's.
+    const a: any = actx;
+    if (String(a.toolContext?.currentChannelProvider ?? "").toLowerCase() !== "bluechatbox" && a.senderIsOwner !== true) {
+      throw new Error("BlueChatBox actions only work for the agent's owner, from BlueChatBox or an owner session.");
+    }
     const { c, chatId, agentName } = setup(actx);
     const view = (m: any) => slim(m, agentName);
     const p = params ?? {};

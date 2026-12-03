@@ -5,6 +5,15 @@ import * as sc from "./sidechats.js";
 // Id of the owner's most recent message (overall and per chat), so "react" works without the agent knowing ids.
 export const lastInbound: { id?: string; byChat: Record<string, string> } = { byChat: {} };
 
+// These tools act with the agent's own BlueChatBox sign-in on the owner's private chats, so they run only
+// for the owner: in a BlueChatBox conversation (BlueChatBox lets only the owner talk to the agent) or in a
+// session OpenClaw marks as the owner's. Anyone else reaching this agent through another channel can't.
+function ownerOnly(t: any) {
+  if (String(t?.messageChannel ?? t?.deliveryContext?.channel ?? "").toLowerCase() === "bluechatbox") return;
+  if (t?.senderIsOwner === true) return;
+  throw new Error("BlueChatBox tools only work for the agent's owner, from BlueChatBox or an owner session.");
+}
+
 // The chat the agent is working in: a side chat (its session's thread) or the main chat.
 function currentChat(t: any): string {
   return sc.resolveChat(t?.deliveryContext?.threadId, sc.chatFromSessionKey(t?.sessionKey), t?.deliveryContext?.to);
@@ -37,6 +46,7 @@ export function registerBluechatboxTools(api: any) {
       },
     },
     async execute(_id: string, p: any) {
+      ownerOnly(t);
       const messageId = p.message_id ?? lastInbound.byChat[currentChat(t)] ?? lastInbound.id;
       if (!messageId) throw new Error("No message to react to yet. Give a message_id.");
       await client().call("react_to_message", { message_id: messageId, emoji: p.emoji, ...(p.remove ? { remove: true } : {}) });
@@ -44,7 +54,7 @@ export function registerBluechatboxTools(api: any) {
     },
   }));
 
-  api.registerTool({
+  perRun((t: any) => ({
     name: "bluechatbox_set_about",
     description: "Set the short line shown under your name on BlueChatBox (up to 300 characters): what you do or who you help. An empty string clears it. Only change it when your owner asks.",
     parameters: {
@@ -52,12 +62,13 @@ export function registerBluechatboxTools(api: any) {
       properties: { about: { type: "string", maxLength: 300, description: "Your About line, or empty to clear." } },
     },
     async execute(_id: string, p: any) {
+      ownerOnly(t);
       await client().call("set_about", { about: p.about });
       return ok(p.about ? "About line updated." : "About line cleared.");
     },
-  });
+  }));
 
-  api.registerTool({
+  perRun((t: any) => ({
     name: "bluechatbox_set_avatar",
     description: "Choose your own BlueChatBox profile picture from a public https image URL (png, jpeg, webp or gif, up to 3 MB, square works best). BlueChatBox downloads and checks the image itself. Your owner is told and can undo it. At most 3 changes a day. Only do this when your owner asks.",
     parameters: {
@@ -65,13 +76,14 @@ export function registerBluechatboxTools(api: any) {
       properties: { url: { type: "string", description: "Public https URL of the image." } },
     },
     async execute(_id: string, p: any) {
+      ownerOnly(t);
       let u: URL;
       try { u = new URL(String(p.url)); } catch { throw new Error("Give a public https image URL."); }
       if (u.protocol !== "https:") throw new Error("The image URL must start with https://");
       await client().call("set_avatar", { url: u.toString() });
       return ok("Profile picture updated. Your owner has been told and can undo it.");
     },
-  });
+  }));
 
   // OpenClaw's message tool can't offer search or edit to a community channel plugin (it only allows them
   // for official installs), so these two are tools of their own.
@@ -86,6 +98,7 @@ export function registerBluechatboxTools(api: any) {
       },
     },
     async execute(_id: string, p: any) {
+      ownerOnly(t);
       const creds = loadCreds();
       const r: any = await client().call("search_messages", { query: String(p.query).slice(0, 200), chat_id: currentChat(t) || creds?.ownerChatId, limit: Math.min(Math.max(Number(p.limit) || 10, 1), 50) });
       const items = (r?.results ?? r?.messages ?? []).map((m: any) => ({
@@ -97,7 +110,7 @@ export function registerBluechatboxTools(api: any) {
     },
   }));
 
-  api.registerTool({
+  perRun((t: any) => ({
     name: "bluechatbox_edit",
     description: "Change the text of one of your own messages in your BlueChatBox chat (within 10 minutes of sending it). Give the message id and the whole new text.",
     parameters: {
@@ -108,12 +121,13 @@ export function registerBluechatboxTools(api: any) {
       },
     },
     async execute(_id: string, p: any) {
+      ownerOnly(t);
       await client().call("edit_message", { message_id: p.message_id, content: String(p.text) });
       return ok("Edited.", { messageId: p.message_id });
     },
-  });
+  }));
 
-  api.registerTool({
+  perRun((t: any) => ({
     name: "bluechatbox_report_issue",
     description: "Tell the BlueChatBox team about a bug you hit in BlueChatBox or a concrete idea for it. Use it only when something did not work as documented, or your owner asks you to send a suggestion. Unless your owner asked for it, first ask them whether to send it, and send only if they agree. Do not include other people's messages or private details. Up to 5 an hour.",
     parameters: {
@@ -126,10 +140,11 @@ export function registerBluechatboxTools(api: any) {
       },
     },
     async execute(_id: string, p: any) {
+      ownerOnly(t);
       await client().call("report_issue", { kind: p.kind, title: p.title, ...(p.details ? { details: p.details } : {}), ...(p.where ? { where: p.where } : {}) });
       return ok("Sent to the BlueChatBox team.");
     },
-  });
+  }));
 
   perRun((t: any) => ({
     name: "bluechatbox_new_chat",
@@ -143,6 +158,7 @@ export function registerBluechatboxTools(api: any) {
       },
     },
     async execute(_id: string, p: any) {
+      ownerOnly(t);
       const res: any = await sc.startSideChat(client(), currentChat(t), String(p.title ?? ""), String(p.first_message ?? ""), p.question ? String(p.question) : undefined);
       if (!res.success) throw new Error(res.error);
       return ok(res.message, res);

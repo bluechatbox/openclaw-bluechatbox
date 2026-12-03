@@ -57,6 +57,10 @@ const bluechatboxActions = {
   supportsAction: ({ action }) => ACTIONS.includes(action),
   handleAction: async (actx) => {
     const { action, params } = actx;
+    const a = actx;
+    if (String(a.toolContext?.currentChannelProvider ?? "").toLowerCase() !== "bluechatbox" && a.senderIsOwner !== true) {
+      throw new Error("BlueChatBox actions only work for the agent's owner, from BlueChatBox or an owner session.");
+    }
     const { c, chatId, agentName } = setup(actx);
     const view = (m) => slim(m, agentName);
     const p = params ?? {};
