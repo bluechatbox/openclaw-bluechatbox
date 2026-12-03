@@ -221,23 +221,15 @@ export async function answerAsk(client: BcbClient, m: any, askId: string): Promi
 // Scheduled jobs (OpenClaw cron jobs that deliver to BlueChatBox)
 // ---------------------------------------------------------------------------
 
-async function gatewayRequest(method: string, params: any): Promise<any> {
-  const g = side.runtime?.gateway;
-  if (typeof g?.request !== "function") throw new Error("no gateway access");
-  return await g.request(method, params, { timeoutMs: 15000 });
-}
+// Read-only: the plugin never changes cron jobs itself (OpenClaw gives community plugins no cron access);
+// changes the owner taps in BlueChatBox are made by the agent with its own cron tool.
 async function listCronJobs(): Promise<any[] | null> {
-  try {
-    const r = await gatewayRequest("cron.list", { includeDisabled: true });
-    const jobs = Array.isArray(r) ? r : r?.jobs;
-    if (Array.isArray(jobs)) return jobs;
-  } catch (e: any) { dbg("cron.list via gateway failed:", String(e?.message ?? e)); }
   try {
     const m: any = await import("openclaw/plugin-sdk/cron-store-runtime");
     const store = await m.loadCronStore(typeof m.resolveCronStorePathAsync === "function" ? await m.resolveCronStorePathAsync() : undefined);
     const jobs = Array.isArray(store) ? store : store?.jobs;
     if (Array.isArray(jobs)) return jobs;
-  } catch {}
+  } catch (e: any) { dbg("cron store:", String(e?.message ?? e)); }
   return null;
 }
 function jobChat(j: any): string | undefined {
@@ -266,8 +258,11 @@ export function jobOwnerChat(j: any): string {
   const m = /:thread:([0-9a-f-]{36})$/i.exec(ownerSessionKey(j));
   return m ? m[1] : side.mainChatId;
 }
-export async function findJob(jobId: string): Promise<any | undefined> {
-  return (await listCronJobs())?.find((x: any) => String(x?.id) === jobId);
+// A job the owner may act on from BlueChatBox: one this plugin lists (it delivers to BlueChatBox and was
+// made from an agent conversation). Any other id in an event is ignored.
+export async function findListedJob(jobId: string): Promise<any | undefined> {
+  const j = (await listCronJobs())?.find((x: any) => String(x?.id) === jobId);
+  return j && jobChat(j) && ownerSessionKey(j) ? j : undefined;
 }
 export async function collectJobs(): Promise<any[] | null> {
   const all = await listCronJobs();
@@ -287,25 +282,7 @@ export async function collectJobs(): Promise<any[] | null> {
   return out.slice(0, 200);
 }
 
-// Apply a Pause / Resume / Delete tapped in BlueChatBox. Returns false when this OpenClaw doesn't let
-// the plugin change cron jobs (then the agent is asked to do it with its cron tool).
-export async function applyJobEvent(kind: string, jobId: string, moveTo?: string): Promise<boolean> {
-  try {
-    if (kind === "job.delete") { await gatewayRequest("cron.remove", { id: jobId }); return true; }
-    const patch: any = { enabled: kind === "job.resume" };
-    if (kind === "job.resume" && moveTo && isChatId(moveTo)) {
-      const jobs = await listCronJobs();
-      const j = jobs?.find((x: any) => String(x?.id) === jobId);
-      const d = { ...(j?.delivery ?? { mode: "announce", channel: ID }) };
-      d.channel = ID; d.to = side.mainChatId;
-      if (moveTo === side.mainChatId) delete d.threadId; else d.threadId = moveTo;
-      patch.delivery = d;
-    }
-    await gatewayRequest("cron.update", { id: jobId, patch });
-    return true;
-  } catch (e: any) { dbg(`${kind} via gateway failed:`, String(e?.message ?? e)); return false; }
-}
 export async function jobsInChat(chatId: string): Promise<any[]> {
   const all = await listCronJobs();
-  return (all ?? []).filter((j: any) => j?.enabled !== false && jobChat(j) === chatId);
+  return (all ?? []).filter((j: any) => j?.enabled !== false && jobChat(j) === chatId && ownerSessionKey(j));
 }

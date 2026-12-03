@@ -12,7 +12,7 @@ import { bluechatboxActions } from "./actions.js";
 import * as sc from "./sidechats.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.5.0";
+const PLUGIN_VERSION = "0.5.1";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -459,9 +459,10 @@ const bluechatboxPlugin = {
         }
       };
       const jobAction = async (kind, jobId, moveTo, title) => {
-        if (await sc.applyJobEvent(kind, jobId, moveTo)) return;
-        const job = await sc.findJob(jobId);
+        if (!["job.pause", "job.resume", "job.delete"].includes(kind)) return;
+        const job = await sc.findListedJob(jobId);
         if (!job) return;
+        if (moveTo && !(moveTo === creds.ownerChatId || sc.isOwnerChat(moveTo))) moveTo = void 0;
         title = title ?? job.name;
         const home = sc.jobOwnerChat(job);
         const what = kind === "job.delete" ? "delete" : kind === "job.pause" ? "pause" : "resume";

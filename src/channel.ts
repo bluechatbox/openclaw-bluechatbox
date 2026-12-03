@@ -13,7 +13,7 @@ import * as sc from "./sidechats.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.5.0";
+const PLUGIN_VERSION = "0.5.1";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -421,12 +421,14 @@ export const bluechatboxPlugin: any = {
         try { await D.deleteSessionEntry({ agentId: route.agentId, sessionKey: route.sessionKey, archiveTranscript: true }); }
         catch (e: any) { ctx.log?.warn?.(`bluechatbox: could not reset the session of a cleared chat: ${e?.message ?? e}`); }
       };
-      // The owner changed a scheduled job in BlueChatBox. If this OpenClaw doesn't let plugins change cron
-      // jobs, the agent is asked to do it with its cron tool.
+      // The owner changed a scheduled job in BlueChatBox. The plugin doesn't change cron jobs itself: it asks
+      // the agent to, with its own cron tool, in the conversation that made the job. Only jobs this plugin
+      // lists are acted on, and a job is only ever moved to one of the owner's chats.
       const jobAction = async (kind: string, jobId: string, moveTo?: string, title?: string) => {
-        if (await sc.applyJobEvent(kind, jobId, moveTo)) return;
-        const job = await sc.findJob(jobId);
+        if (!["job.pause", "job.resume", "job.delete"].includes(kind)) return;
+        const job = await sc.findListedJob(jobId);
         if (!job) return;
+        if (moveTo && !(moveTo === creds.ownerChatId || sc.isOwnerChat(moveTo))) moveTo = undefined;
         title = title ?? job.name;
         const home = sc.jobOwnerChat(job);   // the conversation that made the job is the one allowed to change it
         const what = kind === "job.delete" ? "delete" : kind === "job.pause" ? "pause" : "resume";

@@ -238,25 +238,14 @@ async function answerAsk(client, m, askId) {
   if (res.success) return `[Your owner tapped Move: the new chat "${title}" is started and your first message is there. Continue the topic there. Here, reply NO_REPLY unless something else needs saying.]`;
   return `[Your owner tapped Move, but the new chat couldn't be started: ${res.error}. Tell them in one short line and carry on here.]`;
 }
-async function gatewayRequest(method, params) {
-  const g = side.runtime?.gateway;
-  if (typeof g?.request !== "function") throw new Error("no gateway access");
-  return await g.request(method, params, { timeoutMs: 15e3 });
-}
 async function listCronJobs() {
-  try {
-    const r = await gatewayRequest("cron.list", { includeDisabled: true });
-    const jobs = Array.isArray(r) ? r : r?.jobs;
-    if (Array.isArray(jobs)) return jobs;
-  } catch (e) {
-    dbg("cron.list via gateway failed:", String(e?.message ?? e));
-  }
   try {
     const m = await import("openclaw/plugin-sdk/cron-store-runtime");
     const store = await m.loadCronStore(typeof m.resolveCronStorePathAsync === "function" ? await m.resolveCronStorePathAsync() : void 0);
     const jobs = Array.isArray(store) ? store : store?.jobs;
     if (Array.isArray(jobs)) return jobs;
-  } catch {
+  } catch (e) {
+    dbg("cron store:", String(e?.message ?? e));
   }
   return null;
 }
@@ -286,8 +275,9 @@ function jobOwnerChat(j) {
   const m = /:thread:([0-9a-f-]{36})$/i.exec(ownerSessionKey(j));
   return m ? m[1] : side.mainChatId;
 }
-async function findJob(jobId) {
-  return (await listCronJobs())?.find((x) => String(x?.id) === jobId);
+async function findListedJob(jobId) {
+  const j = (await listCronJobs())?.find((x) => String(x?.id) === jobId);
+  return j && jobChat(j) && ownerSessionKey(j) ? j : void 0;
 }
 async function collectJobs() {
   const all = await listCronJobs();
@@ -309,45 +299,20 @@ async function collectJobs() {
   }
   return out.slice(0, 200);
 }
-async function applyJobEvent(kind, jobId, moveTo) {
-  try {
-    if (kind === "job.delete") {
-      await gatewayRequest("cron.remove", { id: jobId });
-      return true;
-    }
-    const patch = { enabled: kind === "job.resume" };
-    if (kind === "job.resume" && moveTo && isChatId(moveTo)) {
-      const jobs = await listCronJobs();
-      const j = jobs?.find((x) => String(x?.id) === jobId);
-      const d = { ...j?.delivery ?? { mode: "announce", channel: ID } };
-      d.channel = ID;
-      d.to = side.mainChatId;
-      if (moveTo === side.mainChatId) delete d.threadId;
-      else d.threadId = moveTo;
-      patch.delivery = d;
-    }
-    await gatewayRequest("cron.update", { id: jobId, patch });
-    return true;
-  } catch (e) {
-    dbg(`${kind} via gateway failed:`, String(e?.message ?? e));
-    return false;
-  }
-}
 async function jobsInChat(chatId) {
   const all = await listCronJobs();
-  return (all ?? []).filter((j) => j?.enabled !== false && jobChat(j) === chatId);
+  return (all ?? []).filter((j) => j?.enabled !== false && jobChat(j) === chatId && ownerSessionKey(j));
 }
 export {
   ID,
   answerAsk,
-  applyJobEvent,
   autoTitle,
   chatFromSessionKey,
   chatTitle,
   collectJobs,
   createSideChat,
   cut,
-  findJob,
+  findListedJob,
   isChatId,
   isOwnerChat,
   isSideChat,
