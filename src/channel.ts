@@ -13,6 +13,7 @@ import * as sc from "./sidechats.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
+const PLUGIN_VERSION = "0.5.0";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -375,6 +376,8 @@ export const bluechatboxPlugin: any = {
         sc.side.on = !!who?.features?.side_chats;
         if (sc.side.on) await sc.refreshChats(client, signal);
       } catch {}
+      // Tell BlueChatBox which newer features this plugin handles, so the owner's apps offer them.
+      try { await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: false, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal); } catch {}
       const noteReaction = async (x: any) => {
         const user = x?.user ?? {};
         if (!sc.isOwnerChat(x?.chat_id) || !x?.message_id || !x?.emoji || user.is_agent) return;
@@ -422,9 +425,29 @@ export const bluechatboxPlugin: any = {
       // jobs, the agent is asked to do it with its cron tool.
       const jobAction = async (kind: string, jobId: string, moveTo?: string, title?: string) => {
         if (await sc.applyJobEvent(kind, jobId, moveTo)) return;
+        const job = await sc.findJob(jobId);
+        if (!job) return;
+        title = title ?? job.name;
+        const home = sc.jobOwnerChat(job);   // the conversation that made the job is the one allowed to change it
         const what = kind === "job.delete" ? "delete" : kind === "job.pause" ? "pause" : "resume";
         const where = kind === "job.resume" && moveTo && moveTo !== creds.ownerChatId ? ` and deliver it to BlueChatBox chat ${moveTo} (channel bluechatbox, to ${creds.ownerChatId}, threadId ${moveTo})` : "";
-        noteToAgent(creds.ownerChatId, `BlueChatBox: your owner asked to ${what} your scheduled job ${title ? `"${title}" ` : ""}(cron job id ${jobId})${where}. Do it now with your cron tool, without replying unless it fails.`, `bluechatbox:job:${jobId}:${kind}`);
+        const note = `[BlueChatBox Scheduled list] Your owner tapped ${what} on your scheduled job ${title ? `"${title}" ` : ""}(cron job id ${jobId})${where}. Do it now with your cron tool. Reply NO_REPLY when done; if it fails, say so in one short line.`;
+        // A turn of its own, so the change happens now rather than on the agent's next message. Only a failure is shown.
+        void dispatchDm({
+          cfg: ctx.cfg, channel: ID, channelLabel: "BlueChatBox", accountId: "default", channelIngress: "unsupported",
+          peer: { kind: "direct", id: creds.ownerChatId }, senderId: creds.ownerChatId,
+          senderAddress: `bluechatbox:${creds.ownerChatId}`, recipientAddress: `bluechatbox:${creds.agentName}`,
+          conversationLabel: "BlueChatBox owner chat", rawBody: note, bodyForAgent: note, messageId: `bcb-job-${jobId}-${Date.now()}`,
+          ...(home !== creds.ownerChatId ? { threadId: home } : {}),
+          commandAuthorized: false, inboundAccessAuthorized: true, assertAuthority: () => signal.throwIfAborted(),
+          onPartialReply: async () => {},
+          deliver: async (out: any) => {
+            const t = String(out?.text ?? "").trim();
+            if (t && !/^NO_REPLY$/i.test(t)) { try { await sendWithReply(client, sc.resolveChat(home), t); } catch {} }
+          },
+          onRecordError: () => {}, onDispatchError: (e: any) => ctx.log?.warn?.(`bluechatbox job change: ${String(e)}`),
+        } as any).then(() => { sc.side.jobsForce = true; })   // report the result right away
+          .catch((e: any) => ctx.log?.warn?.(`bluechatbox job change: ${e?.message ?? e}`));
       };
       const onChatEvent = async (ev: any) => {
         const kind = String(ev?.type ?? ""); const chatId = String(ev?.chat_id ?? "");

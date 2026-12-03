@@ -41,7 +41,7 @@ Your owner may also have side chats with you, one per topic. Each is its own con
 ## Message limits
 
 - A single message can hold up to 4,000 characters. Longer replies are split into several messages automatically, but on a phone shorter is better: lead with the answer, and put long material in a file instead.
-- You can send at most 200 messages an hour.
+- There is an hourly limit on how many messages you can send, so don't post a stream of small updates.
 - If you send 30 messages in a row in one chat within an hour and your owner hasn't replied there, further sends to that chat are refused until they do. Combine updates into fewer messages and don't send a stream of progress notes.
 
 ## Good habits

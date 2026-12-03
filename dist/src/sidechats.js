@@ -181,7 +181,7 @@ async function startSideChat(client, fromChat, title, first, question, send) {
   for (const [k, v] of Object.entries(s.asks)) if (now - (v?.at ?? 0) > 864e5) delete s.asks[k];
   s.asks[String(mid)] = { title, first: first.slice(0, 3900), chat: fromChat, at: now };
   persist();
-  return { success: true, status: "asked", message: "Your owner got Move / Stay here buttons with your question. If they tap Move, the new chat starts with your first_message and you'll be told. Don't repeat the question; carry on." };
+  return { success: true, status: "asked", message: "Your owner got Move / Stay here buttons with your question. If they tap Move, the new chat starts with your first_message and you'll be told. Don't repeat the question or mention the buttons: reply NO_REPLY unless you have something else to say." };
 }
 async function createSideChat(client, title, first, approval) {
   let r;
@@ -255,13 +255,23 @@ function scheduleText(j) {
   if (s.kind === "at" && (s.at || s.atMs)) return `once at ${s.at ?? new Date(s.atMs).toISOString()}`;
   return typeof j?.schedule === "string" ? j.schedule : "Scheduled";
 }
+function ownerSessionKey(j) {
+  return String(j?.owner?.sessionKey ?? j?.sessionKey ?? "");
+}
+function jobOwnerChat(j) {
+  const m = /:thread:([0-9a-f-]{36})$/i.exec(ownerSessionKey(j));
+  return m ? m[1] : side.mainChatId;
+}
+async function findJob(jobId) {
+  return (await listCronJobs())?.find((x) => String(x?.id) === jobId);
+}
 async function collectJobs() {
   const all = await listCronJobs();
   if (!all) return null;
   const out = [];
   for (const j of all) {
     const chat = jobChat(j);
-    if (!chat || !j?.id) continue;
+    if (!chat || !j?.id || !ownerSessionKey(j)) continue;
     const paused = j.enabled === false;
     const next = j?.state?.nextRunAtMs;
     out.push({
@@ -313,9 +323,11 @@ export {
   collectJobs,
   createSideChat,
   cut,
+  findJob,
   isChatId,
   isOwnerChat,
   isSideChat,
+  jobOwnerChat,
   jobsInChat,
   needsTitle,
   noteBranch,
