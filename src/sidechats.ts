@@ -142,12 +142,27 @@ export function titleFrom(text: string): string | undefined {
   if (t.length > 40) { t = t.slice(0, 40); const sp = t.lastIndexOf(" "); if (sp > 20) t = t.slice(0, sp); t = t.replace(/[,;:\s]+$/, "") + "…"; }
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
+// A title from the agent's own model (OpenClaw's llm runtime), when this OpenClaw offers it.
+async function titleFromModel(text: string, quote: string): Promise<string | undefined> {
+  const llm = side.runtime?.llm;
+  if (typeof llm?.complete !== "function" || !String(text ?? "").trim()) { dbg("title model: no llm runtime"); return undefined; }
+  try {
+    const prompt = `Write a short title (2 to 6 words) for a chat that starts with the message below. Reply with the title only: no quotes, no trailing punctuation, in the message's language.\n\n${quote ? `It continues from: "${cut(quote, 400)}"\n\n` : ""}Message: "${cut(text, 600)}"`;
+    const r: any = await Promise.race([
+      llm.complete({ messages: [{ role: "user", content: prompt }], maxTokens: 30, purpose: "Title a new BlueChatBox chat" }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 20000)),
+    ]);
+    const t = String(r?.text ?? "").split("\n")[0].replace(/^["'“”*#\s]+|["'“”*.\s]+$/g, "").trim();
+    return t && t.length <= 60 ? t : t ? cut(t, 60) : undefined;
+  } catch (e: any) { dbg("title model:", String(e?.message ?? e)); return undefined; }
+}
 export async function autoTitle(client: BcbClient, chatId: string, text: string) {
   const s = saved();
   if (s.titled.includes(chatId)) return;
   s.titled.push(chatId); persist();
   const b = side.chats.get(chatId)?.branched_from;
-  const title = titleFrom(text) ?? titleFrom(String(b?.quote ?? ""));
+  const quote = String(b?.quote ?? "");
+  const title = (await titleFromModel(text, quote)) ?? titleFrom(text) ?? titleFrom(quote);
   const c = side.chats.get(chatId);
   if (!title || !c || s.renamed.includes(chatId) || String(c.title ?? "").trim()) return;
   try { await client.call("set_chat_title", { chat_id: chatId, title: title.slice(0, 60) }); c.title = title; } catch {}

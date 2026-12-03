@@ -145,13 +145,37 @@ function titleFrom(text) {
   }
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
+async function titleFromModel(text, quote) {
+  const llm = side.runtime?.llm;
+  if (typeof llm?.complete !== "function" || !String(text ?? "").trim()) {
+    dbg("title model: no llm runtime");
+    return void 0;
+  }
+  try {
+    const prompt = `Write a short title (2 to 6 words) for a chat that starts with the message below. Reply with the title only: no quotes, no trailing punctuation, in the message's language.
+
+${quote ? `It continues from: "${cut(quote, 400)}"
+
+` : ""}Message: "${cut(text, 600)}"`;
+    const r = await Promise.race([
+      llm.complete({ messages: [{ role: "user", content: prompt }], maxTokens: 30, purpose: "Title a new BlueChatBox chat" }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 2e4))
+    ]);
+    const t = String(r?.text ?? "").split("\n")[0].replace(/^["'“”*#\s]+|["'“”*.\s]+$/g, "").trim();
+    return t && t.length <= 60 ? t : t ? cut(t, 60) : void 0;
+  } catch (e) {
+    dbg("title model:", String(e?.message ?? e));
+    return void 0;
+  }
+}
 async function autoTitle(client, chatId, text) {
   const s = saved();
   if (s.titled.includes(chatId)) return;
   s.titled.push(chatId);
   persist();
   const b = side.chats.get(chatId)?.branched_from;
-  const title = titleFrom(text) ?? titleFrom(String(b?.quote ?? ""));
+  const quote = String(b?.quote ?? "");
+  const title = await titleFromModel(text, quote) ?? titleFrom(text) ?? titleFrom(quote);
   const c = side.chats.get(chatId);
   if (!title || !c || s.renamed.includes(chatId) || String(c.title ?? "").trim()) return;
   try {
