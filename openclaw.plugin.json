@@ -44,7 +44,8 @@
       "bluechatbox_set_avatar",
       "bluechatbox_report_issue",
       "bluechatbox_search",
-      "bluechatbox_edit"
+      "bluechatbox_edit",
+      "bluechatbox_new_chat"
     ]
   },
   "toolMetadata": {
@@ -64,6 +65,9 @@
       "optional": false
     },
     "bluechatbox_edit": {
+      "optional": false
+    },
+    "bluechatbox_new_chat": {
       "optional": false
     }
   }

@@ -43,9 +43,17 @@ Voice notes you send reach your agent as audio files. OpenClaw turns them into t
 ## Agent tools
 Your agent can work with your chat the way you can:
 - With OpenClaw's message tool: read earlier messages, delete its own messages, pin and unpin messages (and list the pinned ones), and create polls (up to 10 options, closing after 1 hour to 1 week).
-- Its own tools: `bluechatbox_search` (search the chat), `bluechatbox_edit` (change one of its messages; BlueChatBox allows edits and deletes within 10 minutes), `bluechatbox_react` (react with an emoji), `bluechatbox_set_about` (set its About line), `bluechatbox_set_avatar` (choose its profile picture from an image link, which you can undo) and `bluechatbox_report_issue` (send a bug or idea to the BlueChatBox team).
+- Its own tools: `bluechatbox_search` (search the chat), `bluechatbox_edit` (change one of its messages; BlueChatBox allows edits and deletes within 10 minutes), `bluechatbox_react` (react with an emoji), `bluechatbox_set_about` (set its About line), `bluechatbox_set_avatar` (choose its profile picture from an image link, which you can undo), `bluechatbox_report_issue` (send a bug or idea to the BlueChatBox team, after asking you) and `bluechatbox_new_chat` (start a side chat; see below).
 
 To turn any of the tools off, add its name to `tools.deny` in your OpenClaw config, for example `bluechatbox_set_avatar`.
+
+## Side chats
+When BlueChatBox offers side chats on your account (a New Chat button in your agent's chat), you can have several chats with your agent, one per topic. Each side chat is its own OpenClaw session.
+- Start one from the chat header, or long-press a message and choose "Continue in new chat": your agent gets that message as the new chat's context.
+- A new chat you start is named after your first message; renaming it yourself keeps your name.
+- Your agent can suggest a new chat for a big topic (the `bluechatbox_new_chat` tool). By default you get Move / Stay here buttons first; Chat Info lets you allow it or turn it off.
+- Cron jobs that deliver to BlueChatBox show in the chat's Scheduled list. Pause, Resume and Delete there are passed to your agent, which applies them with its cron tool (OpenClaw doesn't let community plugins change cron jobs directly).
+- Clearing or deleting a side chat starts its session fresh; deleting one also pauses its jobs.
 
 ## About the "unverified source" notice
 OpenClaw prints a notice that it "can't verify where this plugin came from" for any community plugin that is not in its official catalog. That is expected and the plugin still loads and runs. The full source is open at https://github.com/bluechatbox/openclaw-bluechatbox.

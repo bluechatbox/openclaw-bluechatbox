@@ -9,6 +9,7 @@ import { parseAttachments, downloadAttachment, readLocalFile, DEFAULT_MAX_IN_MB 
 import { BcbClient, loadCreds, saveCreds } from "./client.js";
 import { lastInbound } from "./tools.js";
 import { bluechatboxActions } from "./actions.js";
+import * as sc from "./sidechats.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
 function section(cfg) {
@@ -175,7 +176,8 @@ async function dispatchDm(e) {
     const { onPartialReply, ...rest } = e;
     return await dispatchInboundDirectDm(rest);
   }
-  const route = R.resolveAgentRoute({ cfg: e.cfg, channel: e.channel, accountId: e.accountId, peer: e.peer });
+  const route = { ...R.resolveAgentRoute({ cfg: e.cfg, channel: e.channel, accountId: e.accountId, peer: e.peer }) };
+  if (e.threadId) route.sessionKey = sc.threadSessionKey(route.sessionKey, e.threadId);
   const body = (await I.createChannelInboundEnvelopeBuilderAsync({ cfg: e.cfg, route }))({ channel: e.channelLabel, from: e.conversationLabel, body: e.rawBody, timestamp: e.timestamp });
   const build = e.channelRuntime?.inbound?.buildContext ?? buildChannelInboundEventContext;
   const ctxPayload = await Promise.resolve(build({
@@ -188,9 +190,9 @@ async function dispatchDm(e) {
     timestamp: e.timestamp,
     from: e.senderAddress,
     sender: { id: e.senderId, name: e.conversationLabel },
-    conversation: { kind: "direct", id: e.peer.id, routePeer: e.peer, label: e.conversationLabel },
+    conversation: { kind: "direct", id: e.peer.id, routePeer: e.peer, label: e.conversationLabel, ...e.threadId ? { threadId: e.threadId } : {} },
     route: { agentId: route.agentId, accountId: route.accountId, routeSessionKey: route.sessionKey, dispatchSessionKey: route.sessionKey },
-    reply: { to: e.recipientAddress, originatingTo: e.senderAddress },
+    reply: { to: e.recipientAddress, originatingTo: e.senderAddress, ...e.threadId ? { messageThreadId: e.threadId } : {} },
     message: { body, bodyForAgent: e.bodyForAgent ?? e.rawBody, rawBody: e.rawBody, commandBody: e.rawBody },
     access: { commands: { authorized: e.commandAuthorized === true } },
     channelIngress: e.channelIngress,
@@ -260,6 +262,10 @@ function payloadMedia(out) {
   const list = [...Array.isArray(out?.mediaUrls) ? out.mediaUrls : [], ...out?.mediaUrl ? [out.mediaUrl] : []];
   return [...new Set(list.filter((u) => typeof u === "string" && u))];
 }
+function chatFor(p, creds) {
+  if (!sc.side.mainChatId && creds?.ownerChatId) sc.side.mainChatId = creds.ownerChatId;
+  return sc.resolveChat(p?.threadId, p?.messageThreadId, p?.payload?.threadId, p?.to, p?.target, sc.chatFromSessionKey(p?.sessionKey)) || creds.ownerChatId;
+}
 const basePlugin = createChatChannelPlugin({
   base: createChannelPluginBase({
     id: ID,
@@ -304,9 +310,10 @@ const basePlugin = createChatChannelPlugin({
         const buttons = presentationButtons(out);
         const text = presentationText(out);
         const files = payloadMedia(out);
+        const chat = chatFor(ctx, creds);
         let r;
-        for (let i = 0; i < files.length; i++) r = await sendOneFile(c, creds.ownerChatId, files[i], i === 0 && !buttons && text.trim() ? text : void 0);
-        if (text.trim() && (buttons || !files.length)) r = await sendWithReply(c, creds.ownerChatId, text, ctx.replyToId ?? out.replyToId, void 0, buttons);
+        for (let i = 0; i < files.length; i++) r = await sendOneFile(c, chat, files[i], i === 0 && !buttons && text.trim() ? text : void 0);
+        if (text.trim() && (buttons || !files.length)) r = await sendWithReply(c, chat, text, ctx.replyToId ?? out.replyToId, void 0, buttons);
         return { channel: ID, messageId: String(messageIdOf(r) ?? Date.now()) };
       }
     },
@@ -317,7 +324,7 @@ const basePlugin = createChatChannelPlugin({
         if (pb) {
           const creds0 = loadCreds();
           if (creds0?.ownerChatId) {
-            const r0 = await sendWithReply(new BcbClient(creds0), creds0.ownerChatId, params.text, params.replyToId, void 0, pb);
+            const r0 = await sendWithReply(new BcbClient(creds0), chatFor(params, creds0), params.text, params.replyToId, void 0, pb);
             return { messageId: String(messageIdOf(r0) ?? Date.now()) };
           }
         }
@@ -325,7 +332,7 @@ const basePlugin = createChatChannelPlugin({
         const creds = loadCreds();
         if (!creds?.ownerChatId) throw new Error("BlueChatBox is not connected yet. Run: openclaw bluechatbox connect");
         const c = new BcbClient(creds);
-        const r = await sendWithReply(c, creds.ownerChatId, params.text, params.replyToId);
+        const r = await sendWithReply(c, chatFor(params, creds), params.text, params.replyToId);
         return { messageId: String(r?.message?.id ?? r?.id ?? Date.now()) };
       },
       sendMedia: async (params) => {
@@ -334,7 +341,7 @@ const basePlugin = createChatChannelPlugin({
         const c = new BcbClient(creds);
         const src = params.filePath ?? params.mediaPath ?? params.path ?? params.mediaUrl ?? params.url;
         if (!src) throw new Error("BlueChatBox sendMedia got no file or URL");
-        const r = await sendOneFile(c, creds.ownerChatId, String(src), params.text || params.caption || void 0);
+        const r = await sendOneFile(c, chatFor(params, creds), String(src), params.text || params.caption || void 0);
         return { messageId: String(r?.message?.id ?? r?.id ?? Date.now()) };
       }
     }
@@ -351,22 +358,29 @@ const bluechatboxPlugin = {
     ...basePlugin.agentPrompt,
     messageToolCapabilities: () => ["inlineButtons"],
     messageToolHints: () => [
-      "BlueChatBox has one chat, with your owner. For read, delete, pin, unpin, list-pins and poll, leave the target empty: they always act on this chat.",
+      sc.side.on ? "BlueChatBox chats are all with your owner: the main chat and any side chats (one per topic). Leave the target empty to act on the chat you're in." : "BlueChatBox has one chat, with your owner. For read, delete, pin, unpin, list-pins and poll, leave the target empty: they always act on this chat.",
       "To search the chat use the bluechatbox_search tool; to change one of your messages use bluechatbox_edit. Use messageId for delete/pin (ids come from read or search). You can edit or delete only your own messages, within 10 minutes of sending."
     ]
   },
   streaming: { blockStreamingCoalesceDefaults: { minChars: 200, idleMs: 1500 } },
   meta: { ...basePlugin.meta, label: "BlueChatBox", selectionLabel: "BlueChatBox", docsPath: "/channels/bluechatbox", blurb: "Chat with your OpenClaw agent from the BlueChatBox app on iPhone, Android, Mac and web." },
-  // BlueChatBox has exactly one chat per agent: the owner's. Any target the agent names means that chat.
+  // Every BlueChatBox chat of an agent is with its owner: the main chat, plus side chats when they're on.
+  // A side chat's id or title names it; any other target means the main chat.
   messaging: {
     inferTargetChatType: () => "direct",
     targetResolver: {
-      hint: "BlueChatBox has one chat, with your owner. Send to the owner chat; any target name works.",
+      hint: "All BlueChatBox chats are with your owner. Leave the target as the owner chat; a side chat's id or title picks that chat.",
       looksLikeId: () => true,
-      resolveTarget: async () => {
+      resolveTarget: async (p) => {
         const c = loadCreds();
         if (!c?.ownerChatId) return null;
-        return { to: c.ownerChatId, kind: "user", display: c.ownerName ?? "owner", source: "normalized" };
+        const raw = String(p?.input ?? p?.raw ?? p?.target ?? p ?? "").replace(/^bluechatbox:/i, "").trim();
+        let id = sc.resolveChat(raw);
+        if (id === sc.side.mainChatId && raw && sc.side.on) {
+          for (const [cid, ch] of sc.side.chats) if (!ch?.is_main && String(ch?.title ?? "").toLowerCase() === raw.toLowerCase()) id = cid;
+        }
+        const main = !id || id === c.ownerChatId;
+        return { to: main ? c.ownerChatId : id, kind: "user", display: main ? c.ownerName ?? "owner" : `${c.ownerName ?? "owner"} \xB7 ${sc.chatTitle(id)}`, source: "normalized" };
       }
     }
   },
@@ -382,16 +396,22 @@ const bluechatboxPlugin = {
       const maxIn = (cfgMb > 0 ? cfgMb : DEFAULT_MAX_IN_MB) * 1024 * 1024;
       let after = {};
       let backoff = 1e3;
-      const typing = new Typing(client, creds.ownerChatId);
+      sc.side.mainChatId = creds.ownerChatId;
+      try {
+        const who = await client.call("whoami", {}, signal);
+        sc.side.on = !!who?.features?.side_chats;
+        if (sc.side.on) await sc.refreshChats(client, signal);
+      } catch {
+      }
       const noteReaction = async (x) => {
         const user = x?.user ?? {};
-        if (x?.chat_id !== creds.ownerChatId || !x?.message_id || !x?.emoji || user.is_agent) return;
+        if (!sc.isOwnerChat(x?.chat_id) || !x?.message_id || !x?.emoji || user.is_agent) return;
         if (creds.ownerUserId && String(user.user_id ?? "") !== creds.ownerUserId) return;
         const S = systemEventSdk, R = routingSdk;
         if (typeof S.enqueueRoutedSystemEvent !== "function" || typeof R.resolveAgentRoute !== "function") return;
         let excerpt = "", own = true;
         try {
-          const rr = await client.call("read_messages", { chat_id: creds.ownerChatId, limit: 100 }, signal);
+          const rr = await client.call("read_messages", { chat_id: x.chat_id, limit: 100 }, signal);
           const found = extractMessages(rr).find((y) => String(y.id) === String(x.message_id));
           if (found) {
             own = !!found.is_ai;
@@ -403,7 +423,7 @@ const bluechatboxPlugin = {
         const who = user.name ?? creds.ownerName ?? "Your owner";
         const what = `${own ? "your" : "their"} message${excerpt ? ` "${excerpt}"` : ""}`;
         const text = x.action === "removed" ? `BlueChatBox reaction removed: ${who} took back ${x.emoji} on ${what}` : `BlueChatBox reaction added: ${who} reacted ${x.emoji} to ${what}`;
-        const route = R.resolveAgentRoute({ cfg: ctx.cfg, channel: ID, accountId: "default", peer: { kind: "direct", id: creds.ownerChatId } });
+        const route = sc.sessionKeyFor(ctx.cfg, x.chat_id);
         S.enqueueRoutedSystemEvent(
           text,
           { agentId: route.agentId, sessionKey: route.sessionKey },
@@ -411,6 +431,99 @@ const bluechatboxPlugin = {
         );
         dbg("reaction", text);
       };
+      const noteToAgent = (chatId, text, key) => {
+        const S = systemEventSdk;
+        if (typeof S.enqueueRoutedSystemEvent !== "function") return;
+        const route = sc.sessionKeyFor(ctx.cfg, chatId);
+        if (route.sessionKey) S.enqueueRoutedSystemEvent(text, { agentId: route.agentId, sessionKey: route.sessionKey }, { contextKey: key });
+      };
+      const endSession = async (chatId) => {
+        const route = sc.sessionKeyFor(ctx.cfg, chatId);
+        if (!route.sessionKey || chatId === creds.ownerChatId && !/bluechatbox/i.test(route.sessionKey)) return;
+        let D;
+        try {
+          D = await import("openclaw/plugin-sdk/session-store-runtime");
+        } catch {
+          return;
+        }
+        if (typeof D?.deleteSessionEntry !== "function") return;
+        try {
+          await D.deleteSessionEntry({ agentId: route.agentId, sessionKey: route.sessionKey, archiveTranscript: true });
+        } catch (e) {
+          ctx.log?.warn?.(`bluechatbox: could not reset the session of a cleared chat: ${e?.message ?? e}`);
+        }
+      };
+      const jobAction = async (kind, jobId, moveTo, title) => {
+        if (await sc.applyJobEvent(kind, jobId, moveTo)) return;
+        const what = kind === "job.delete" ? "delete" : kind === "job.pause" ? "pause" : "resume";
+        const where = kind === "job.resume" && moveTo && moveTo !== creds.ownerChatId ? ` and deliver it to BlueChatBox chat ${moveTo} (channel bluechatbox, to ${creds.ownerChatId}, threadId ${moveTo})` : "";
+        noteToAgent(creds.ownerChatId, `BlueChatBox: your owner asked to ${what} your scheduled job ${title ? `"${title}" ` : ""}(cron job id ${jobId})${where}. Do it now with your cron tool, without replying unless it fails.`, `bluechatbox:job:${jobId}:${kind}`);
+      };
+      const onChatEvent = async (ev) => {
+        const kind = String(ev?.type ?? "");
+        const chatId = String(ev?.chat_id ?? "");
+        const s = sc.saved();
+        if (kind === "chat.created" && chatId) {
+          sc.side.chats.set(chatId, { chat_id: chatId, is_main: false, title: ev.title ?? "", created_by: ev.created_by, branched_from: ev.branched_from });
+          sc.noteBranch(chatId, ev.branched_from);
+        } else if (kind === "chat.renamed" && chatId) {
+          const c = sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false };
+          c.title = ev.title ?? "";
+          sc.side.chats.set(chatId, c);
+          if (!s.renamed.includes(chatId)) s.renamed.push(chatId);
+        } else if (kind === "chat.deleted" && chatId) {
+          const jobs = await sc.jobsInChat(chatId);
+          sc.side.chats.delete(chatId);
+          delete s.context[chatId];
+          for (const [k, v] of Object.entries(s.asks)) if (v?.chat === chatId) delete s.asks[k];
+          await endSession(chatId);
+          for (const j of jobs) await jobAction("job.pause", String(j.id), void 0, j.name);
+          sc.side.jobsForce = true;
+        } else if (kind === "chat.cleared" && chatId) {
+          await endSession(chatId);
+        } else if (kind === "settings.changed") {
+          sc.side.newChats = String(ev.new_chats ?? sc.side.newChats);
+        } else if (kind === "job.pause" || kind === "job.resume" || kind === "job.delete") {
+          await jobAction(kind, String(ev.job_id ?? ""), ev.move_to_chat_id ?? void 0);
+          sc.side.jobsForce = true;
+        } else return;
+        sc.persist();
+      };
+      (async () => {
+        let tick = 0, sig = "", sentAt = 0;
+        while (!signal.aborted) {
+          await new Promise((r) => setTimeout(r, 5e3));
+          tick += 5;
+          try {
+            if (!sc.side.on) {
+              if (tick >= 900) {
+                tick = 0;
+                const who = await client.call("whoami", {}, signal);
+                if (who?.features?.side_chats) {
+                  sc.side.on = true;
+                  sc.side.jobsForce = true;
+                  await sc.refreshChats(client, signal);
+                }
+              }
+              continue;
+            }
+            if (!sc.side.jobsForce && tick < 60) continue;
+            const force = sc.side.jobsForce;
+            sc.side.jobsForce = false;
+            tick = 0;
+            const jobs = await sc.collectJobs();
+            if (!jobs) continue;
+            const next = JSON.stringify(jobs);
+            if (!force && next === sig && Date.now() - sentAt < 18e5) continue;
+            await client.call("report_scheduled_jobs", { jobs }, signal);
+            if (next !== sig) ctx.log?.info?.(`bluechatbox: reported ${jobs.length} scheduled job(s)`);
+            sig = next;
+            sentAt = Date.now();
+          } catch (e) {
+            if (!signal.aborted) dbg("side loop", String(e?.message ?? e));
+          }
+        }
+      })();
       ctx.log?.info?.(`bluechatbox: listening as ${creds.agentName}`);
       if (creds.cursors && Object.keys(creds.cursors).length) {
         after = { ...creds.cursors };
@@ -430,9 +543,21 @@ const bluechatboxPlugin = {
               after_seq_by_chat: after,
               timeout_seconds: 25,
               include_reactions: true,
-              ...typeof creds.reactionsAfter === "number" ? { reactions_after: creds.reactionsAfter } : {}
+              ...typeof creds.reactionsAfter === "number" ? { reactions_after: creds.reactionsAfter } : {},
+              ...sc.side.on ? { include_chat_events: true, ...typeof sc.saved().eventsAfter === "number" ? { chat_events_after: sc.saved().eventsAfter } : {} } : {}
             }, signal);
             backoff = 1e3;
+            for (const ev of r?.chat_events ?? []) {
+              try {
+                await onChatEvent(ev);
+              } catch (e) {
+                ctx.log?.warn?.(`bluechatbox chat event ${ev?.type}: ${e?.message ?? e}`);
+              }
+            }
+            if (typeof r?.chat_events_after === "number" && r.chat_events_after !== sc.saved().eventsAfter) {
+              sc.saved().eventsAfter = r.chat_events_after;
+              sc.persist();
+            }
             for (const x of r?.reactions ?? []) {
               try {
                 await noteReaction(x);
@@ -454,15 +579,27 @@ const bluechatboxPlugin = {
                 if (seen.has(id)) continue;
                 seen.add(id);
                 if (seen.size > 2e3) seen.clear();
-                if (m.chat_id !== creds.ownerChatId) continue;
-                if (m.id ?? m.message_id) lastInbound.id = String(m.id ?? m.message_id);
+                if (m.side_chat && sc.side.on && !sc.side.chats.has(m.chat_id)) await sc.refreshChats(client, signal);
+                if (!sc.isOwnerChat(m.chat_id)) continue;
+                const chatId = m.chat_id;
+                const isSide = chatId !== creds.ownerChatId;
                 const sid = String(m.sender?.user_id ?? m.user_id ?? m.sender_id ?? "");
                 if (creds.ownerUserId && sid && sid !== creds.ownerUserId) continue;
                 if (!sid && creds.ownerUserId) continue;
                 if (m.sender?.is_agent || m.is_mine || m.from_self) continue;
+                if (m.id ?? m.message_id) {
+                  lastInbound.id = String(m.id ?? m.message_id);
+                  lastInbound.byChat[chatId] = lastInbound.id;
+                }
                 const raw = String(m.content ?? m.text ?? "");
-                const { text, items } = parseAttachments(raw);
+                let { text, items } = parseAttachments(raw);
+                const answered = String(m.answered_button ?? "");
+                if (answered && sc.saved().asks[answered]) {
+                  text = await sc.answerAsk(client, m, answered);
+                  items = [];
+                }
                 if (!text && items.length === 0) continue;
+                const typing = new Typing(client, chatId);
                 const inputs = [];
                 const problems = [];
                 for (const a of items) {
@@ -472,7 +609,7 @@ const bluechatboxPlugin = {
                 }
                 if (problems.length) {
                   try {
-                    await client.call("send_message", { chat_id: creds.ownerChatId, content: `I couldn't open: ${problems.join("; ")}.`, reply_to: id });
+                    await client.call("send_message", { chat_id: chatId, content: `I couldn't open: ${problems.join("; ")}.`, reply_to: id });
                   } catch {
                   }
                 }
@@ -482,7 +619,7 @@ const bluechatboxPlugin = {
                 if (tries > 2) {
                   ctx.log?.warn?.(`bluechatbox: skipping message ${id} after ${tries - 1} failed attempts`);
                   try {
-                    await client.call("send_message", { chat_id: creds.ownerChatId, content: "Sorry, I couldn't answer that message. Please send it again or rephrase it.", reply_to: id });
+                    await client.call("send_message", { chat_id: chatId, content: "Sorry, I couldn't answer that message. Please send it again or rephrase it.", reply_to: id });
                   } catch {
                   }
                   continue;
@@ -492,11 +629,13 @@ const bluechatboxPlugin = {
                   saveCreds(creds);
                 } catch {
                 }
+                const context = isSide ? sc.takeContext(chatId) : void 0;
+                if (isSide && sc.needsTitle(chatId)) void sc.autoTitle(client, chatId, text);
                 let quote = "";
                 const replyId = m.reply_to ?? m.reply_to_id ?? m.payload?.reply_to;
                 if (replyId) {
                   try {
-                    const rr = await client.call("read_messages", { chat_id: creds.ownerChatId, limit: 100 }, signal);
+                    const rr = await client.call("read_messages", { chat_id: chatId, limit: 100 }, signal);
                     const found = extractMessages(rr).find((x) => String(x.id) === String(replyId));
                     if (found) {
                       const body = parseAttachments(String(found.content ?? "")).text.replace(/\s+/g, " ").trim();
@@ -595,12 +734,12 @@ const bluechatboxPlugin = {
                 const sendText = async (t, buttons, streaming = false) => {
                   const target = replied ? void 0 : await replyTarget();
                   replied = true;
-                  return await sendWithReply(client, creds.ownerChatId, t, target, void 0, buttons, streaming);
+                  return await sendWithReply(client, chatId, t, target, void 0, buttons, streaming);
                 };
                 let replyTargetP = null;
                 const replyTarget = () => replyTargetP ??= (async () => {
                   try {
-                    const rr = await client.call("read_messages", { chat_id: creds.ownerChatId, limit: 20 }, signal);
+                    const rr = await client.call("read_messages", { chat_id: chatId, limit: 20 }, signal);
                     const newer = extractMessages(rr).some((x) => (x.seq ?? 0) > (m.seq ?? 0) && !x.is_ai);
                     return newer ? id : void 0;
                   } catch {
@@ -636,9 +775,10 @@ const bluechatboxPlugin = {
                     senderId: creds.ownerChatId,
                     senderAddress: `bluechatbox:${creds.ownerChatId}`,
                     recipientAddress: `bluechatbox:${creds.agentName}`,
-                    conversationLabel: "BlueChatBox owner chat",
+                    conversationLabel: isSide ? `BlueChatBox side chat: ${sc.chatTitle(chatId)}` : "BlueChatBox owner chat",
+                    ...isSide ? { threadId: chatId } : {},
                     rawBody: text,
-                    bodyForAgent: quote + text,
+                    bodyForAgent: (context ? context + "\n" : "") + quote + text,
                     messageId: id,
                     ...inputs.length ? { channelRuntime: { inbound: { buildContext: (p) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {},
                     commandAuthorized: true,
@@ -700,7 +840,7 @@ ${body}`;
                           const failed = [];
                           for (let i = 0; i < files.length; i++) {
                             try {
-                              await sendOneFile(client, creds.ownerChatId, files[i], i === 0 && t.trim() ? t : void 0);
+                              await sendOneFile(client, chatId, files[i], i === 0 && t.trim() ? t : void 0);
                             } catch (e) {
                               failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`);
                             }

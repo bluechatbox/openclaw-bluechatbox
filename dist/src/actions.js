@@ -1,6 +1,7 @@
 import { jsonResult } from "openclaw/plugin-sdk/channel-actions";
 import { BcbClient, loadCreds } from "./client.js";
 import { parseAttachments } from "./media.js";
+import * as sc from "./sidechats.js";
 const ACTIONS = ["read", "delete", "unsend", "pin", "unpin", "list-pins", "poll"];
 function str(p, ...keys) {
   for (const k of keys) {
@@ -44,16 +45,19 @@ function slim(m, agentName) {
     ...m?.poll ? { poll: m.poll } : {}
   };
 }
-function setup() {
+function setup(ctx) {
   const creds = loadCreds();
   if (!creds?.ownerChatId) throw new Error("BlueChatBox is not connected yet. Run: openclaw bluechatbox connect");
-  return { c: new BcbClient(creds), chatId: creds.ownerChatId, agentName: creds.agentName };
+  const p = ctx?.params ?? {}, t = ctx?.toolContext ?? {};
+  const chatId = sc.resolveChat(p.threadId, p.to, p.target, p.channelId, t.currentThreadTs, t.currentChannelId, sc.chatFromSessionKey(ctx?.sessionKey ?? t.sessionKey)) || creds.ownerChatId;
+  return { c: new BcbClient(creds), chatId, agentName: creds.agentName };
 }
 const bluechatboxActions = {
   describeMessageTool: () => loadCreds()?.ownerChatId ? { actions: [...ACTIONS], capabilities: [] } : null,
   supportsAction: ({ action }) => ACTIONS.includes(action),
-  handleAction: async ({ action, params }) => {
-    const { c, chatId, agentName } = setup();
+  handleAction: async (actx) => {
+    const { action, params } = actx;
+    const { c, chatId, agentName } = setup(actx);
     const view = (m) => slim(m, agentName);
     const p = params ?? {};
     switch (action) {
