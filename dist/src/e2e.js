@@ -271,7 +271,7 @@ class E2e {
     await this.e2e("publish_key_packages", {
       device_id: this.st.device_id,
       platform: "openclaw",
-      label: `OpenClaw (${this.creds.agentName})`.slice(0, 80),
+      label: "OpenClaw",
       packages,
       ...unused === 0 ? { last_resort: b64(this.device.keyPackage()) } : {}
     });
