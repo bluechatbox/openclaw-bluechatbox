@@ -651,7 +651,9 @@ export class E2e {
       }
     }
     if (tool === "edit_message" && args?.message_id && !args.e2e) {
-      const chat = this.sentChat.get(String(args.message_id));
+      // Our own encrypted messages, including ones sent before a restart (found in the saved copies).
+      let chat = this.sentChat.get(String(args.message_id));
+      if (!chat) for (const [k, v] of this.plain) if (k.startsWith(`${args.message_id}:`)) { chat = v.chat_id; break; }
       const s = chat ? await this.state(chat).catch(() => null) : null;
       if (chat && s?.on) return this.editEncrypted(c, chat, args, signal);
       return c.callRaw(tool, args, signal);
