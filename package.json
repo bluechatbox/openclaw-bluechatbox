@@ -27,7 +27,7 @@
     }
   },
   "scripts": {
-    "build": "esbuild index.ts setup-entry.ts src/*.ts --outdir=dist --outbase=. --format=esm --platform=node --target=node24"
+    "build": "esbuild index.ts setup-entry.ts src/*.ts --outdir=dist --outbase=. --format=esm --platform=node --target=node24 && rm -rf dist/mls && cp -R mls dist/mls"
   },
   "files": [
     "dist",

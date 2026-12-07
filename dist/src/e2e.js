@@ -1,0 +1,474 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import { createRequire } from "node:module";
+import { hooks, saveCreds } from "./client.js";
+const req = createRequire(import.meta.url);
+let core;
+const mls = () => core ??= req("../mls/bcb_mls.js");
+const stateDir = () => path.join(process.env.OPENCLAW_STATE_DIR ?? path.join(os.homedir(), ".openclaw"), "bluechatbox", "e2e");
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = (u) => Buffer.from(u).toString("base64");
+const unb64 = (s) => new Uint8Array(Buffer.from(s, "base64"));
+const gid = (main) => enc.encode(main);
+const keyOf = (id, msg) => `${id}:${crypto.createHash("sha256").update(msg).digest("base64url").slice(0, 16)}`;
+const PLACEHOLDER = "\u{1F512} Encrypted message";
+const MAX_PLAIN = 5e3;
+function writeSecret(p, data) {
+  fs.mkdirSync(path.dirname(p), { recursive: true, mode: 448 });
+  const tmp = `${p}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, data, { mode: 384 });
+  fs.renameSync(tmp, p);
+}
+function takeLock() {
+  const p = path.join(stateDir(), "lock");
+  fs.mkdirSync(stateDir(), { recursive: true, mode: 448 });
+  for (let i = 0; i < 2; i++) {
+    try {
+      fs.writeFileSync(p, String(process.pid), { flag: "wx", mode: 384 });
+      process.once("exit", () => {
+        try {
+          if (fs.readFileSync(p, "utf8") === String(process.pid)) fs.rmSync(p);
+        } catch {
+        }
+      });
+      return true;
+    } catch {
+      let pid = 0;
+      try {
+        pid = Number(fs.readFileSync(p, "utf8")) || 0;
+      } catch {
+      }
+      if (pid === process.pid) return true;
+      let alive = false;
+      try {
+        if (pid) {
+          process.kill(pid, 0);
+          alive = true;
+        }
+      } catch {
+      }
+      if (alive) return false;
+      try {
+        fs.rmSync(p);
+      } catch {
+      }
+    }
+  }
+  return false;
+}
+function userIdFromToken(token) {
+  const part = token.split(".")[1] ?? "";
+  const sub = JSON.parse(Buffer.from(part, "base64url").toString("utf8"))?.sub;
+  if (!sub) throw new Error("no user id in the access token");
+  return String(sub);
+}
+class E2e {
+  constructor(c, creds, log = {}) {
+    this.c = c;
+    this.creds = creds;
+    this.log = log;
+  }
+  c;
+  creds;
+  log;
+  st;
+  device = null;
+  plain = /* @__PURE__ */ new Map();
+  plainDirty = false;
+  lostDevice;
+  chain = Promise.resolve();
+  states = /* @__PURE__ */ new Map();
+  sentChat = /* @__PURE__ */ new Map();
+  // our encrypted messages: id -> chat (for edits)
+  synced = /* @__PURE__ */ new Map();
+  lastRegister = 0;
+  active = false;
+  /** Call once when the channel starts. Turns encryption handling on if the owner's account has
+   *  the feature; registers this install as a device so the owner can switch encryption on. */
+  async start(signal) {
+    if (!this.creds.ownerChatId) return;
+    let s;
+    try {
+      s = await this.state(this.creds.ownerChatId, true);
+    } catch (e) {
+      this.log.warn?.(`bluechatbox e2e: ${e?.message ?? e}`);
+      return;
+    }
+    if (!s.available) return;
+    if (!takeLock()) {
+      this.log.warn?.("bluechatbox e2e: another OpenClaw process holds the encryption state; this one won't encrypt");
+      return;
+    }
+    await this.run(async () => {
+      await this.load();
+      await this.register();
+      if (s.on && s.group_chat_id) await this.sync(s.group_chat_id, true, true);
+    });
+    this.active = true;
+    hooks.call = (client, tool, args, sig) => this.call(client, tool, args, sig);
+    this.log.info?.(`bluechatbox: end-to-end encryption ready (${s.on ? "on" : "off"} for your chat)`);
+    (async () => {
+      while (!signal?.aborted) {
+        await new Promise((r) => setTimeout(r, 10 * 6e4));
+        if (signal?.aborted) break;
+        try {
+          const now = await this.state(this.creds.ownerChatId, true);
+          await this.run(async () => {
+            await this.register();
+            if (now.on && now.group_chat_id) await this.sync(now.group_chat_id, true, true);
+          });
+        } catch (e) {
+          this.log.warn?.(`bluechatbox e2e: ${e?.message ?? e}`);
+        }
+      }
+    })();
+  }
+  // ---- state ---------------------------------------------------------------------------------
+  /** Serialises everything that touches the MLS state, and saves it after each step. */
+  run(fn) {
+    const next = this.chain.then(async () => {
+      try {
+        return await fn();
+      } finally {
+        if (this.device) this.save();
+      }
+    });
+    this.chain = next.catch(() => {
+    });
+    return next;
+  }
+  async load() {
+    if (this.device) return;
+    const userId = userIdFromToken(await this.c.token());
+    const dir = stateDir();
+    let st = null;
+    try {
+      st = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+    } catch {
+    }
+    let snap = null;
+    try {
+      snap = new Uint8Array(fs.readFileSync(path.join(dir, "mls.bin")));
+    } catch {
+    }
+    const { Device } = mls();
+    if (st && st.user_id === userId && snap) {
+      this.st = st;
+      this.device = Device.restore(snap);
+    } else {
+      const old = this.creds.e2eDevice;
+      this.lostDevice = old && old !== st?.device_id ? old : st?.device_id;
+      this.st = { user_id: userId, device_id: crypto.randomUUID(), joined: {} };
+      this.device = new Device(enc.encode(`${userId}/${this.st.device_id}`));
+      this.creds.e2eDevice = this.st.device_id;
+      saveCreds(this.creds);
+      try {
+        fs.rmSync(path.join(dir, "plain.json"));
+      } catch {
+      }
+    }
+    try {
+      const saved = JSON.parse(fs.readFileSync(path.join(dir, "plain.json"), "utf8"));
+      for (const [k, v] of Object.entries(saved)) this.plain.set(k, v);
+    } catch {
+    }
+  }
+  save() {
+    const dir = stateDir();
+    writeSecret(path.join(dir, "mls.bin"), this.device.export());
+    writeSecret(path.join(dir, "state.json"), JSON.stringify(this.st));
+    if (this.plainDirty) {
+      const rows = [...this.plain.entries()].sort((a, b) => b[1].at - a[1].at).slice(0, MAX_PLAIN);
+      this.plain = new Map(rows);
+      writeSecret(path.join(dir, "plain.json"), JSON.stringify(Object.fromEntries(rows)));
+      this.plainDirty = false;
+    }
+  }
+  keep(key, p) {
+    this.plain.set(key, p);
+    this.plainDirty = true;
+  }
+  e2e(action, args = {}) {
+    return this.c.callRaw("e2e", { action, ...args });
+  }
+  async state(chatId, fresh = false) {
+    const hit = this.states.get(chatId);
+    if (hit && !fresh && Date.now() - hit.at < 3e4) return hit.s;
+    const s = await this.e2e("state", { chat_id: chatId });
+    this.states.set(chatId, { at: Date.now(), s });
+    return s;
+  }
+  /** This install keeps at least 5 unused key packages on the server (tops up to 20). */
+  async register() {
+    if (this.lostDevice) {
+      try {
+        await this.e2e("forget_device", { device_id: this.lostDevice });
+      } catch {
+      }
+      this.lostDevice = void 0;
+    }
+    const r = await this.e2e("devices", { user_id: this.st.user_id });
+    const unused = (r?.devices ?? []).find((x) => x.device_id === this.st.device_id)?.unused ?? 0;
+    this.lastRegister = Date.now();
+    if (unused >= 5) return;
+    const packages = Array.from({ length: 20 - unused }, () => b64(this.device.keyPackage()));
+    await this.e2e("publish_key_packages", {
+      device_id: this.st.device_id,
+      platform: "openclaw",
+      label: `OpenClaw (${this.creds.agentName})`.slice(0, 80),
+      packages,
+      ...unused === 0 ? { last_resort: b64(this.device.keyPackage()) } : {}
+    });
+  }
+  // ---- group ---------------------------------------------------------------------------------
+  /** Brings the group up to date: joins from a waiting welcome, applies the commits we missed and
+   *  (while encryption is on) adds the owner's and our devices that should be in and removes ones
+   *  that are gone. Creates the group if nobody has yet. False if we're not in it yet. */
+  async sync(main, on, force = false) {
+    const d = this.device, g = gid(main), now = Date.now();
+    const last = this.synced.get(main) ?? { commits: 0, roster: 0 };
+    if (!d.hasGroup(g)) {
+      const r = await this.e2e("welcomes", { device_id: this.st.device_id });
+      for (const w of Array.isArray(r) ? r : r?.welcomes ?? []) {
+        if (w.group_chat_id !== main) continue;
+        try {
+          d.join(unb64(w.welcome));
+          this.st.joined[main] = w.epoch + 1;
+        } catch {
+        }
+        try {
+          await this.e2e("ack_welcome", { id: w.id });
+        } catch {
+        }
+      }
+    }
+    if (!d.hasGroup(g)) {
+      const r = await this.e2e("epoch", { chat_id: main });
+      const epoch = Number(r?.epoch ?? r ?? 0);
+      if (epoch > 0 || !on) return false;
+      d.createGroup(g);
+      this.st.joined[main] = 0;
+    }
+    if (force || now - last.commits > 3e3) {
+      await this.applyCommits(main);
+      last.commits = now;
+    }
+    if (on && (force || now - last.roster > 6e4)) {
+      await this.reconcile(main);
+      last.roster = now;
+    }
+    this.synced.set(main, last);
+    return true;
+  }
+  async applyCommits(main) {
+    const d = this.device, g = gid(main);
+    for (; ; ) {
+      const r = await this.e2e("commits_since", { chat_id: main, from_epoch: Number(d.epoch(g)) });
+      const commits = Array.isArray(r) ? r : r?.commits ?? [];
+      if (!commits.length) return;
+      for (const c of commits) if (c.epoch === Number(d.epoch(g))) d.process(g, unb64(c.commit));
+      if (commits.length < 500) return;
+    }
+  }
+  async reconcile(main) {
+    const d = this.device, g = gid(main);
+    const owner = this.creds.ownerUserId;
+    if (!owner) return;
+    const want = [];
+    for (const u of [owner, this.st.user_id]) {
+      const r = await this.e2e("devices", { user_id: u });
+      for (const x of r?.devices ?? []) want.push({ user: u, device: x.device_id });
+    }
+    const idOf = (m) => `${m.user}/${m.device}`;
+    const me = `${this.st.user_id}/${this.st.device_id}`;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const have = new Set(d.members(g));
+      const wantIds = new Set(want.map(idOf));
+      const missing = want.filter((m) => !have.has(idOf(m)));
+      const gone = [...have].filter((id) => !wantIds.has(id) && id !== me);
+      if (!missing.length && !gone.length) return;
+      const adds = [];
+      for (const m of missing) {
+        try {
+          const r = await this.e2e("claim_key_package", { user_id: m.user, device_id: m.device });
+          adds.push({ m, kp: unb64(String(r?.key_package ?? r)) });
+        } catch {
+        }
+      }
+      if (!adds.length && !gone.length) return;
+      const epoch = Number(d.epoch(g));
+      const c = d.changeMembers(g, adds.map((a) => a.kp), gone.map((id) => enc.encode(id)));
+      const welcome = c.welcome ? b64(c.welcome) : null;
+      try {
+        await this.e2e("submit_commit", {
+          chat_id: main,
+          device_id: this.st.device_id,
+          epoch,
+          commit: b64(c.commit),
+          ...welcome ? { welcomes: adds.map((a) => ({ user_id: a.m.user, device_id: a.m.device, welcome })) } : {}
+        });
+        d.applyPendingCommit(g);
+        if (adds.length || gone.length) this.log.info?.(`bluechatbox e2e: ${adds.length} device(s) added, ${gone.length} removed`);
+        return;
+      } catch (e) {
+        d.clearPendingCommit(g);
+        if (!String(e?.message ?? e).includes("mls_epoch_conflict")) throw e;
+        await this.applyCommits(main);
+      }
+    }
+  }
+  // ---- messages ------------------------------------------------------------------------------
+  async encrypt(chatId, body) {
+    const s = await this.state(chatId);
+    if (!s.on || !s.group_chat_id) throw new Error("This chat isn't encrypted");
+    const main = s.group_chat_id;
+    return this.run(async () => {
+      await this.load();
+      if (!await this.sync(main, true)) throw new Error("This agent hasn't been added to the encrypted chat yet: open the chat in BlueChatBox so your app can add it, then try again.");
+      const g = gid(main);
+      const epoch = Number(this.device.epoch(g));
+      const msg = b64(this.device.encrypt(g, enc.encode(JSON.stringify({ chat_id: chatId, ...body }))));
+      return { epoch, msg };
+    });
+  }
+  /** Every message object in a tool result that carries e2e gets its text back. */
+  async decryptResult(r, chatHint) {
+    const items = [];
+    const walk = (x, chat) => {
+      if (Array.isArray(x)) {
+        for (const y of x) walk(y, chat);
+        return;
+      }
+      if (!x || typeof x !== "object") return;
+      const here = typeof x.chat_id === "string" ? x.chat_id : chat;
+      if ((x.id || x.message_id) && typeof x.e2e?.msg === "string") {
+        if (here) items.push({ o: x, chat: here });
+        return;
+      }
+      for (const k of Object.keys(x)) walk(x[k], here);
+    };
+    walk(r, chatHint);
+    if (!items.length) return;
+    const need = [];
+    for (const it of items) {
+      const p = this.plain.get(keyOf(String(it.o.id ?? it.o.message_id), it.o.e2e.msg));
+      if (p) this.show(it.o, p);
+      else need.push(it);
+    }
+    if (!need.length) return;
+    need.sort((a, b) => (a.o.seq ?? 0) - (b.o.seq ?? 0));
+    const byMain = /* @__PURE__ */ new Map();
+    for (const it of need) {
+      const s = await this.state(it.chat).catch(() => null);
+      if (!s?.group_chat_id) {
+        this.show(it.o, { chat_id: it.chat, text: null, failed: "unreadable", at: Date.now() });
+        continue;
+      }
+      byMain.set(s.group_chat_id, [...byMain.get(s.group_chat_id) ?? [], it]);
+    }
+    await this.run(async () => {
+      await this.load();
+      for (const [main, list] of byMain) {
+        const inGroup = await this.sync(main, false).catch(() => false);
+        const g = gid(main);
+        for (const { o, chat } of list) {
+          const id = String(o.id ?? o.message_id), key = keyOf(id, o.e2e.msg);
+          const known = this.plain.get(key);
+          if (known) {
+            this.show(o, known);
+            continue;
+          }
+          let p;
+          try {
+            if (!inGroup) throw new Error("not in group");
+            if (Number(o.e2e.epoch) > Number(this.device.epoch(g))) await this.sync(main, false, true);
+            const got = this.device.process(g, unb64(o.e2e.msg));
+            if (got.kind !== "app" || !got.plaintext) throw new Error(got.kind);
+            const body = JSON.parse(dec.decode(got.plaintext));
+            if (body.chat_id && body.chat_id !== chat) throw new Error("wrong chat");
+            p = { chat_id: chat, text: String(body.text ?? ""), reply_to: body.reply_to ?? null, ...body.buttons ? { buttons: body.buttons } : {}, at: Date.now() };
+          } catch {
+            const joined = this.st.joined[main];
+            p = { chat_id: chat, text: null, at: Date.now(), failed: joined === void 0 || Number(o.e2e.epoch) < joined ? "before_device" : "unreadable" };
+          }
+          this.keep(key, p);
+          this.show(o, p);
+        }
+      }
+    });
+  }
+  show(o, p) {
+    o.content = p.text ?? (p.failed === "before_device" ? "\u{1F512} Sent before this agent was added to the encrypted chat" : PLACEHOLDER);
+    if (p.reply_to && !o.reply_to) o.reply_to = p.reply_to;
+    if (p.buttons && !o.buttons) o.buttons = p.buttons;
+    o.e2e_plain = p.text !== null;
+  }
+  async sendEncrypted(c, args, signal) {
+    const body = { text: String(args.content ?? ""), reply_to: args.reply_to ?? null };
+    if (args.buttons?.length) body.buttons = args.buttons;
+    if (args.task) body.task = args.task;
+    const e = await this.encrypt(args.chat_id, body);
+    const out = { chat_id: args.chat_id, e2e: { ...e, ...args.buttons?.length ? { buttons_meta: { count: args.buttons.length } } : {} } };
+    for (const k of ["reply_to", "agent_name", "streaming"]) if (args[k] !== void 0) out[k] = args[k];
+    const r = await c.callRaw("send_message", out, signal);
+    const id = r?.message?.id ?? r?.message_id ?? r?.id;
+    if (id) {
+      this.sentChat.set(String(id), args.chat_id);
+      await this.run(async () => {
+        this.keep(keyOf(String(id), e.msg), { chat_id: args.chat_id, text: String(args.content ?? ""), reply_to: args.reply_to ?? null, at: Date.now() });
+      });
+    }
+    return r;
+  }
+  async editEncrypted(c, chatId, args, signal) {
+    const body = { text: String(args.content ?? "") };
+    if (args.task) body.task = args.task;
+    const e = await this.encrypt(chatId, body);
+    const out = { message_id: args.message_id, e2e: e };
+    for (const k of ["streaming", "streaming_done"]) if (args[k] !== void 0) out[k] = args[k];
+    const r = await c.callRaw("edit_message", out, signal);
+    await this.run(async () => {
+      this.keep(keyOf(String(args.message_id), e.msg), { chat_id: chatId, text: String(args.content ?? ""), at: Date.now() });
+    });
+    return r;
+  }
+  static refused(e) {
+    return /end-to-end encrypted/i.test(String(e?.message ?? e));
+  }
+  /** Every MCP tool call goes through here while encryption handling is active. */
+  async call(c, tool, args, signal) {
+    if (!this.active) return c.callRaw(tool, args, signal);
+    if (tool === "send_message" && args?.chat_id && !args.e2e) {
+      const s = await this.state(args.chat_id).catch(() => null);
+      if (s?.on) return this.sendEncrypted(c, args, signal);
+      try {
+        return await c.callRaw(tool, args, signal);
+      } catch (e) {
+        if (!E2e.refused(e)) throw e;
+        this.states.delete(args.chat_id);
+        return this.sendEncrypted(c, args, signal);
+      }
+    }
+    if (tool === "edit_message" && args?.message_id && !args.e2e) {
+      const chat = this.sentChat.get(String(args.message_id));
+      const s = chat ? await this.state(chat).catch(() => null) : null;
+      if (chat && s?.on) return this.editEncrypted(c, chat, args, signal);
+      return c.callRaw(tool, args, signal);
+    }
+    if (tool === "read_messages" || tool === "wait_for_messages") {
+      const r = await c.callRaw(tool, args, signal);
+      try {
+        await this.decryptResult(r, args?.chat_id);
+      } catch (e) {
+        this.log.warn?.(`bluechatbox e2e: couldn't decrypt: ${e?.message ?? e}`);
+      }
+      return r;
+    }
+    return c.callRaw(tool, args, signal);
+  }
+}
+export {
+  E2e
+};

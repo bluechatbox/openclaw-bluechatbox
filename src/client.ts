@@ -20,7 +20,12 @@ export type Creds = {
   ownerName?: string;
   claimCode?: string;
   claimUri?: string;
+  e2eDevice?: string;        // this install's end-to-end encryption device (see e2e.ts)
 };
+
+// Set by e2e.ts once end-to-end encryption is active: every tool call then goes through it, so
+// messages to an encrypted chat are encrypted and incoming ones come back decrypted.
+export const hooks: { call?: (c: BcbClient, tool: string, args: any, signal?: AbortSignal) => Promise<any> } = {};
 
 const credPath = () =>
   path.join(process.env.OPENCLAW_STATE_DIR ?? path.join(os.homedir(), ".openclaw"), "bluechatbox", "credentials.json");
@@ -105,6 +110,11 @@ export class BcbClient {
   }
 
   async call(tool: string, args: any = {}, signal?: AbortSignal): Promise<any> {
+    if (hooks.call) return hooks.call(this, tool, args, signal);
+    return this.callRaw(tool, args, signal);
+  }
+
+  async callRaw(tool: string, args: any = {}, signal?: AbortSignal): Promise<any> {
     if (!this.sid) await this.init(signal);
     let r: any;
     try { r = await this.rpc("tools/call", { name: tool, arguments: args }, signal); }

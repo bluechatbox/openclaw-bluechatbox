@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 const DEFAULT_BASE = "https://bluechatbox.com";
+const hooks = {};
 const credPath = () => path.join(process.env.OPENCLAW_STATE_DIR ?? path.join(os.homedir(), ".openclaw"), "bluechatbox", "credentials.json");
 function loadCreds() {
   try {
@@ -94,6 +95,10 @@ class BcbClient {
     await this.rpc("notifications/initialized", {}, signal, true);
   }
   async call(tool, args = {}, signal) {
+    if (hooks.call) return hooks.call(this, tool, args, signal);
+    return this.callRaw(tool, args, signal);
+  }
+  async callRaw(tool, args = {}, signal) {
     if (!this.sid) await this.init(signal);
     let r;
     try {
@@ -123,6 +128,7 @@ export {
   BcbClient,
   DEFAULT_BASE,
   clearCreds,
+  hooks,
   loadCreds,
   saveCreds,
   signup

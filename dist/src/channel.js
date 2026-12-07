@@ -6,6 +6,7 @@ import * as outboundSdk from "openclaw/plugin-sdk/channel-outbound";
 import * as payloadSdk from "openclaw/plugin-sdk/reply-payload";
 import * as systemEventSdk from "openclaw/plugin-sdk/system-event-runtime";
 import { parseAttachments, downloadAttachment, readLocalFile, DEFAULT_MAX_IN_MB } from "./media.js";
+import { E2e } from "./e2e.js";
 import { BcbClient, loadCreds, saveCreds } from "./client.js";
 import { lastInbound } from "./tools.js";
 import { bluechatboxActions } from "./actions.js";
@@ -438,6 +439,11 @@ const bluechatboxPlugin = {
       try {
         await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: true, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal);
       } catch {
+      }
+      try {
+        await new E2e(client, creds, ctx.log).start(signal);
+      } catch (e) {
+        ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`);
       }
       const noteReaction = async (x) => {
         const user = x?.user ?? {};
