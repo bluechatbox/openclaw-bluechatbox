@@ -20,7 +20,7 @@ let ok = 0;
 const check = (cond, what) => { if (!cond) { console.error("FAIL:", what); process.exit(1); } ok++; console.log("ok:", what); };
 
 // ---- stand-in server ----
-const srv = { on: false, devices: new Map(), commits: [], welcomes: [], rows: [], seq: 0, wid: 0, files: new Map() };
+const srv = { on: false, devices: new Map(), commits: [], welcomes: [], rows: [], seq: 0, wid: 0, files: new Map(), chats: new Map(), jobs: [] };
 const devs = (u) => srv.devices.get(u) ?? srv.devices.set(u, new Map()).get(u);
 function api(tool, a) {
   if (tool === "e2e") switch (a.action) {
@@ -47,6 +47,14 @@ function api(tool, a) {
       ...(a.e2e ? { e2e: { v: 2, epoch: a.e2e.epoch, msg: a.e2e.msg } } : {}), ...(a.e2e?.files ? { e2e_files: a.e2e.files } : {}) };
     srv.rows.push(row); return { message: { id: row.id } };
   }
+  if (tool === "new_chat") {
+    if (srv.on && (a.title || a.first_message || !a.title_e2e)) throw new Error("This chat is end-to-end encrypted, so its title must be too");
+    const id = `side${++srv.wid}`; srv.chats.set(id, { chat_id: id, title: a.title ?? "", ...(a.title_e2e ? { title_e2e: a.title_e2e } : {}) });
+    return { chat_id: id };
+  }
+  if (tool === "set_chat_title") { if (srv.on && !a.title_e2e) throw new Error("…its title must be too"); Object.assign(srv.chats.get(a.chat_id), { title: a.title ?? "", title_e2e: a.title_e2e }); return { ok: true }; }
+  if (tool === "report_scheduled_jobs") { if (srv.on && a.jobs.some(j => j.title || !j.e2e)) throw new Error("…its title must be too"); srv.jobs = a.jobs; return { ok: true }; }
+  if (tool === "list_owner_chats") return { chats: [...srv.chats.values()].map(c => structuredClone(c)) };
   if (tool === "edit_message") { const r = srv.rows.find(x => x.id === a.message_id); r.e2e = { v: 2, ...a.e2e }; return { ok: true }; }
   if (tool === "wait_for_messages") return { messages: srv.rows.filter(r => r.seq > (a.after ?? 0)).map(r => structuredClone(r)) };
   throw new Error("unexpected tool " + tool);
@@ -148,6 +156,30 @@ const link = content.match(/\((https:[^)]+)\)/)[1];
 const got = await e.fileFor(link, 1e6);
 check(got && got.bytes.equals(pdf) && got.mime === "application/pdf", "agent downloads, checks and decrypts the owner's file");
 check(await e.fileFor("https://bluechatbox.com/other", 1e6) === null, "other links aren't touched");
+
+// 4c. Titles: side chats and jobs.
+const ownerTitle = (t) => { const b = JSON.parse(dec.decode(web.process(g, unb64(t.msg)).plaintext)); return b.chat_id === MAIN ? b : null; };
+r = await client.call("new_chat", { title: "Japan trip", first_message: "Let's plan it" });
+const side = srv.chats.get(r.chat_id);
+check(side.title === "" && ownerTitle(side.title_e2e)?.title === "Japan trip", "new side chat's title goes out encrypted");
+row = srv.rows.at(-1);
+check(row.chat_id === r.chat_id && ownerRead(row).text === "Let's plan it", "its first message follows encrypted");
+await client.call("report_scheduled_jobs", { jobs: [{ job_id: "j1", title: "Morning brief", schedule: "Every day at 8:00", paused: false }] });
+const jb = ownerTitle(srv.jobs[0].e2e);
+check(!srv.jobs[0].title && jb?.job_id === "j1" && jb.title === "Morning brief" && jb.schedule === "Every day at 8:00", "job title and schedule go out encrypted");
+ownerSync();
+const renamed = { epoch: Number(web.epoch(g)), msg: b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, title: "Renamed by owner" })))) };
+Object.assign(side, { title: "", title_e2e: renamed });
+r = await client.call("list_owner_chats", {});
+check(r.chats.find(c => c.chat_id === side.chat_id).title === "Renamed by owner", "owner's encrypted rename reads as the title");
+r = await client.call("list_owner_chats", {});
+check(r.chats.find(c => c.chat_id === side.chat_id).title === "Renamed by owner", "read again from the saved copy");
+let changed = null; e.onChange = (on) => { changed = on; };
+srv.on = false; await e.state(MAIN, true);
+check(changed === false, "switching off is noticed (jobs get re-reported)");
+await client.call("report_scheduled_jobs", { jobs: [{ job_id: "j1", title: "Morning brief", schedule: "Every day at 8:00", paused: false }] });
+check(srv.jobs[0].title === "Morning brief", "jobs go plain again while off");
+srv.on = true; await e.state(MAIN, true);
 
 // 5. Restart: state restored from disk.
 hooks.call = undefined;

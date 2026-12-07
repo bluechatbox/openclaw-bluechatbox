@@ -121,7 +121,9 @@ export class E2e {
   private sentChat = new Map<string, string>();      // our encrypted messages: id -> chat (for edits)
   private synced = new Map<string, { commits: number; roster: number }>();
   private lastRegister = 0;
+  private lastOn?: boolean;
   active = false;
+  onChange?: (on: boolean) => void;
 
   constructor(private c: BcbClient, private creds: Creds, private log: Log = {}) {}
 
@@ -221,6 +223,9 @@ export class E2e {
     if (hit && !fresh && Date.now() - hit.at < 30_000) return hit.s;
     const s = await this.e2e("state", { chat_id: chatId }) as ChatState;
     this.states.set(chatId, { at: Date.now(), s });
+    // Switched on or off: the plugin re-reports its jobs (encrypted while on).
+    if (chatId === this.creds.ownerChatId && this.lastOn !== undefined && this.lastOn !== s.on) { try { this.onChange?.(s.on); } catch {} }
+    if (chatId === this.creds.ownerChatId) this.lastOn = s.on;
     return s;
   }
 
@@ -507,6 +512,92 @@ export class E2e {
     return r;
   }
 
+  // ---- titles (side chats and scheduled jobs) --------------------------------------------------
+  // Bound to the pair: the body's chat_id is the main chat. Kept by the SHA-256 of msg, since lists
+  // with the same encrypted titles are read again and again.
+  private async encTitle(body: Record<string, unknown>): Promise<{ epoch: number; msg: string }> {
+    const main = this.creds.ownerChatId!;
+    const e = await this.encrypt(main, body);
+    await this.run(async () => { this.keep(`t:${crypto.createHash("sha256").update(e.msg).digest("base64url")}`, { chat_id: main, text: String(body.title ?? ""), at: Date.now() }); });
+    return e;
+  }
+
+  private async decryptTitles(r: any) {
+    const items: any[] = [];
+    const walk = (x: any) => {
+      if (Array.isArray(x)) { for (const y of x) walk(y); return; }
+      if (!x || typeof x !== "object") return;
+      if (typeof x.title_e2e?.msg === "string") items.push(x);
+      for (const k of Object.keys(x)) if (k !== "title_e2e") walk(x[k]);
+    };
+    walk(r);
+    if (!items.length || !this.creds.ownerChatId) return;
+    const s = await this.state(this.creds.ownerChatId).catch(() => null);
+    const main = s?.group_chat_id;
+    await this.run(async () => {
+      await this.load();
+      let synced = false;
+      for (const o of items) {
+        const key = `t:${crypto.createHash("sha256").update(o.title_e2e.msg).digest("base64url")}`;
+        let p = this.plain.get(key);
+        if (!p && main) {
+          try {
+            if (!synced) { synced = true; await this.sync(main, false); }
+            const g = gid(main);
+            if (Number(o.title_e2e.epoch) > Number(this.device.epoch(g))) await this.sync(main, false, true);
+            const got = this.device.process(g, unb64(o.title_e2e.msg));
+            const body = JSON.parse(dec.decode(got.plaintext));
+            if (got.kind !== "app" || body.chat_id !== main) throw new Error("not this pair's");
+            p = { chat_id: main, text: String(body.title ?? ""), at: Date.now() };
+          } catch {
+            p = { chat_id: main, text: null, failed: "unreadable", at: Date.now() };
+          }
+          this.keep(key, p);
+        }
+        if (p && p.text !== null && !o.title) o.title = p.text;
+      }
+    });
+  }
+
+  private async pairOn(): Promise<boolean> {
+    if (!this.creds.ownerChatId) return false;
+    const s = await this.state(this.creds.ownerChatId).catch(() => null);
+    return !!s?.on;
+  }
+
+  private async newChatEncrypted(c: BcbClient, args: any, signal?: AbortSignal) {
+    const { title, first_message, ...rest } = args;
+    const out = { ...rest, title_e2e: await this.encTitle({ title: String(title ?? "") }) };
+    const r = await c.callRaw("new_chat", out, signal);
+    const id = String(r?.chat_id ?? "");
+    // The opening message can't ride along in the clear: it goes as the new chat's first encrypted post.
+    if (id && first_message) {
+      try { await this.sendEncrypted(c, { chat_id: id, content: String(first_message) }, signal); }
+      catch (e: any) { this.log.warn?.(`bluechatbox e2e: first message of the new chat: ${e?.message ?? e}`); }
+    }
+    return r;
+  }
+
+  private async jobsEncrypted(c: BcbClient, args: any, signal?: AbortSignal) {
+    const jobs = [];
+    for (const j of args.jobs ?? []) {
+      const { title, schedule, ...rest } = j;
+      jobs.push({ ...rest, e2e: await this.encTitle({ job_id: j.job_id, title: String(title ?? ""), schedule: schedule ?? null }) });
+    }
+    return c.callRaw("report_scheduled_jobs", { ...args, jobs }, signal);
+  }
+
+  /** Plain first; while the pair is encrypted (or the server says so), the encrypted form. */
+  private async titled(c: BcbClient, tool: string, args: any, enc: () => Promise<any>, signal?: AbortSignal) {
+    if (await this.pairOn()) return enc();
+    try { return await c.callRaw(tool, args, signal); }
+    catch (e: any) {
+      if (!/end-to-end encrypted|must be too|encrypted/i.test(String(e?.message ?? e))) throw e;
+      if (this.creds.ownerChatId) this.states.delete(this.creds.ownerChatId);
+      return enc();
+    }
+  }
+
   private static refused(e: any) { return /end-to-end encrypted/i.test(String(e?.message ?? e)); }
 
   /** Every MCP tool call goes through here while encryption handling is active. */
@@ -538,9 +629,15 @@ export class E2e {
       if (chat && s?.on) return this.editEncrypted(c, chat, args, signal);
       return c.callRaw(tool, args, signal);
     }
-    if (tool === "read_messages" || tool === "wait_for_messages") {
+    if (tool === "new_chat") return this.titled(c, tool, args, () => this.newChatEncrypted(c, args, signal), signal);
+    if (tool === "set_chat_title" && args?.chat_id) {
+      const { title, ...rest } = args;
+      return this.titled(c, tool, args, async () => c.callRaw(tool, { ...rest, title_e2e: await this.encTitle({ title: String(title ?? "") }) }, signal), signal);
+    }
+    if (tool === "report_scheduled_jobs") return this.titled(c, tool, args, () => this.jobsEncrypted(c, args, signal), signal);
+    if (tool === "read_messages" || tool === "wait_for_messages" || tool === "list_owner_chats") {
       const r = await c.callRaw(tool, args, signal);
-      try { await this.decryptResult(r, args?.chat_id); }
+      try { await this.decryptResult(r, args?.chat_id); await this.decryptTitles(r); }
       catch (e: any) { this.log.warn?.(`bluechatbox e2e: couldn't decrypt: ${e?.message ?? e}`); }
       return r;
     }

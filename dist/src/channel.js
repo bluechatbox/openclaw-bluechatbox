@@ -441,7 +441,11 @@ const bluechatboxPlugin = {
       } catch {
       }
       try {
-        await new E2e(client, creds, ctx.log).start(signal);
+        const e2e = new E2e(client, creds, ctx.log);
+        e2e.onChange = () => {
+          sc.side.jobsForce = true;
+        };
+        await e2e.start(signal);
       } catch (e) {
         ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`);
       }
