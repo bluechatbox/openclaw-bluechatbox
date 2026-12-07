@@ -145,15 +145,19 @@ export class E2e {
     hooks.call = (client, tool, args, sig) => this.call(client, tool, args, sig);
     hooks.e2eFile = (url, max, sig) => this.fileFor(url, max, sig);
     this.log.info?.(`bluechatbox: end-to-end encryption ready (${s.on ? "on" : "off"} for your chat)`);
-    // Keep key packages topped up and the member list current while the gateway runs.
+    // Keep the member list current while the gateway runs: the agent is usually the member that's
+    // online, so a new owner device (new browser, phone) gets in within a minute. Key packages are
+    // topped up every 10 minutes.
     (async () => {
+      let ticks = 0;
       while (!signal?.aborted) {
-        await new Promise(r => setTimeout(r, 10 * 60_000));
+        await new Promise(r => setTimeout(r, 60_000));
         if (signal?.aborted) break;
+        ticks++;
         try {
           const now = await this.state(this.creds.ownerChatId!, true);
           await this.run(async () => {
-            await this.register();
+            if (ticks % 10 === 0) await this.register();
             if (now.on && now.group_chat_id) await this.sync(now.group_chat_id, true, true);
           });
         } catch (e: any) { this.log.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); }

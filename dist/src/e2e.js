@@ -154,13 +154,15 @@ class E2e {
     hooks.e2eFile = (url, max, sig) => this.fileFor(url, max, sig);
     this.log.info?.(`bluechatbox: end-to-end encryption ready (${s.on ? "on" : "off"} for your chat)`);
     (async () => {
+      let ticks = 0;
       while (!signal?.aborted) {
-        await new Promise((r) => setTimeout(r, 10 * 6e4));
+        await new Promise((r) => setTimeout(r, 6e4));
         if (signal?.aborted) break;
+        ticks++;
         try {
           const now = await this.state(this.creds.ownerChatId, true);
           await this.run(async () => {
-            await this.register();
+            if (ticks % 10 === 0) await this.register();
             if (now.on && now.group_chat_id) await this.sync(now.group_chat_id, true, true);
           });
         } catch (e) {
