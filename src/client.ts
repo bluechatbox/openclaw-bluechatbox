@@ -25,7 +25,11 @@ export type Creds = {
 
 // Set by e2e.ts once end-to-end encryption is active: every tool call then goes through it, so
 // messages to an encrypted chat are encrypted and incoming ones come back decrypted.
-export const hooks: { call?: (c: BcbClient, tool: string, args: any, signal?: AbortSignal) => Promise<any> } = {};
+export const hooks: {
+  call?: (c: BcbClient, tool: string, args: any, signal?: AbortSignal) => Promise<any>;
+  // A file in an encrypted message: its decrypted bytes for the stand-in link media.ts found, or null for any other link.
+  e2eFile?: (url: string, maxBytes: number, signal?: AbortSignal) => Promise<{ bytes: Buffer; mime?: string; name?: string } | null>;
+} = {};
 
 const credPath = () =>
   path.join(process.env.OPENCLAW_STATE_DIR ?? path.join(os.homedir(), ".openclaw"), "bluechatbox", "credentials.json");

@@ -15,6 +15,47 @@ const gid = (main) => enc.encode(main);
 const keyOf = (id, msg) => `${id}:${crypto.createHash("sha256").update(msg).digest("base64url").slice(0, 16)}`;
 const PLACEHOLDER = "\u{1F512} Encrypted message";
 const MAX_PLAIN = 5e3;
+const MAX_FILE = 20 * 1024 * 1024;
+const fileLinks = /* @__PURE__ */ new Map();
+const linkFor = (chat, a) => `https://bluechatbox.com/e2e-file/${chat}/${a.id}`;
+function imageSize(b) {
+  try {
+    if (b.length > 24 && b.readUInt32BE(0) === 2303741511) return { width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+    if (b.length > 10 && b.toString("ascii", 0, 3) === "GIF") return { width: b.readUInt16LE(6), height: b.readUInt16LE(8) };
+    if (b.length > 30 && b.toString("ascii", 0, 4) === "RIFF" && b.toString("ascii", 8, 12) === "WEBP") {
+      const f = b.toString("ascii", 12, 16);
+      if (f === "VP8X") return { width: 1 + b.readUIntLE(24, 3), height: 1 + b.readUIntLE(27, 3) };
+      if (f === "VP8 ") return { width: b.readUInt16LE(26) & 16383, height: b.readUInt16LE(28) & 16383 };
+      if (f === "VP8L") {
+        const v = b.readUInt32LE(21);
+        return { width: 1 + (v & 16383), height: 1 + (v >> 14 & 16383) };
+      }
+    }
+    if (b[0] === 255 && b[1] === 216) {
+      let i = 2;
+      while (i + 9 < b.length) {
+        if (b[i] !== 255) {
+          i++;
+          continue;
+        }
+        const m = b[i + 1], len = b.readUInt16BE(i + 2);
+        if (m >= 192 && m <= 207 && m !== 196 && m !== 200 && m !== 204) return { height: b.readUInt16BE(i + 5), width: b.readUInt16BE(i + 7) };
+        i += 2 + len;
+      }
+    }
+  } catch {
+  }
+  return {};
+}
+function sniff(b) {
+  if (b.length > 4 && b.readUInt32BE(0) === 2303741511) return "image/png";
+  if (b[0] === 255 && b[1] === 216) return "image/jpeg";
+  if (b.toString("ascii", 0, 3) === "GIF") return "image/gif";
+  if (b.toString("ascii", 0, 4) === "RIFF" && b.toString("ascii", 8, 12) === "WEBP") return "image/webp";
+  if (b.toString("ascii", 0, 5) === "%PDF-") return "application/pdf";
+  return void 0;
+}
+const kindOf = (mime) => mime.startsWith("image/") && mime !== "image/svg+xml" ? "image" : mime.startsWith("video/") ? "video" : mime.startsWith("audio/") ? "voice" : "file";
 function writeSecret(p, data) {
   fs.mkdirSync(path.dirname(p), { recursive: true, mode: 448 });
   const tmp = `${p}.${process.pid}.tmp`;
@@ -108,6 +149,7 @@ class E2e {
     });
     this.active = true;
     hooks.call = (client, tool, args, sig) => this.call(client, tool, args, sig);
+    hooks.e2eFile = (url, max, sig) => this.fileFor(url, max, sig);
     this.log.info?.(`bluechatbox: end-to-end encryption ready (${s.on ? "on" : "off"} for your chat)`);
     (async () => {
       while (!signal?.aborted) {
@@ -388,7 +430,16 @@ class E2e {
             if (got.kind !== "app" || !got.plaintext) throw new Error(got.kind);
             const body = JSON.parse(dec.decode(got.plaintext));
             if (body.chat_id && body.chat_id !== chat) throw new Error("wrong chat");
-            p = { chat_id: chat, text: String(body.text ?? ""), reply_to: body.reply_to ?? null, ...body.buttons ? { buttons: body.buttons } : {}, at: Date.now() };
+            const files = Array.isArray(o.e2e_files) ? o.e2e_files.map(String) : [];
+            const atts = Array.isArray(body.attachments) ? body.attachments.filter((a) => a && files.includes(String(a.id)) && a.key && a.nonce && a.sha256) : [];
+            p = {
+              chat_id: chat,
+              text: String(body.text ?? ""),
+              reply_to: body.reply_to ?? null,
+              ...body.buttons ? { buttons: body.buttons } : {},
+              ...atts.length ? { attachments: atts } : {},
+              at: Date.now()
+            };
           } catch {
             const joined = this.st.joined[main];
             p = { chat_id: chat, text: null, at: Date.now(), failed: joined === void 0 || Number(o.e2e.epoch) < joined ? "before_device" : "unreadable" };
@@ -401,6 +452,14 @@ class E2e {
   }
   show(o, p) {
     o.content = p.text ?? (p.failed === "before_device" ? "\u{1F512} Sent before this agent was added to the encrypted chat" : PLACEHOLDER);
+    for (const a of p.attachments ?? []) {
+      const url = linkFor(p.chat_id, a);
+      fileLinks.set(url, { chat: p.chat_id, a });
+      const frag = a.width && a.height ? `#w=${a.width}&h=${a.height}` : "";
+      const token = a.kind === "image" ? `![image](${url}${frag})` : `[file:${String(a.name ?? "file").replace(/[\]|]/g, "_")}|${Number(a.size ?? 0)}|${a.mime ?? ""}](${url}${frag})`;
+      o.content = o.content ? `${o.content}
+${token}` : token;
+    }
     if (p.reply_to && !o.reply_to) o.reply_to = p.reply_to;
     if (p.buttons && !o.buttons) o.buttons = p.buttons;
     o.e2e_plain = p.text !== null;
@@ -434,6 +493,67 @@ class E2e {
     });
     return r;
   }
+  /** The decrypted bytes behind a stand-in file link; null for any other link. */
+  async fileFor(url, maxBytes, signal) {
+    const hit = fileLinks.get(url.split("#")[0]);
+    if (!hit) return null;
+    const { chat, a } = hit;
+    if ((a.size ?? 0) > maxBytes) throw Object.assign(new Error("too large"), { tooLarge: true });
+    const r = await this.e2e("file_url", { chat_id: chat, file_id: a.id });
+    const res = await fetch(String(r?.url ?? r), { signal: AbortSignal.any([AbortSignal.timeout(6e4), ...signal ? [signal] : []]), redirect: "error" });
+    if (!res.ok) throw new Error(`download ${res.status}`);
+    const enc2 = Buffer.from(await res.arrayBuffer());
+    if (enc2.length > maxBytes + 16) throw Object.assign(new Error("too large"), { tooLarge: true });
+    if (crypto.createHash("sha256").update(enc2).digest("base64") !== a.sha256.replace(/\s+/g, "")) throw new Error("checksum mismatch");
+    const d = crypto.createDecipheriv("aes-256-gcm", Buffer.from(a.key, "base64"), Buffer.from(a.nonce, "base64"));
+    d.setAuthTag(enc2.subarray(enc2.length - 16));
+    const bytes = Buffer.concat([d.update(enc2.subarray(0, enc2.length - 16)), d.final()]);
+    return { bytes, mime: a.mime, name: a.name };
+  }
+  /** send_file to an encrypted chat: encrypt the file here, upload it, then send the message that carries its key. */
+  async sendFileEncrypted(c, args, signal) {
+    let bytes, name = String(args.filename ?? ""), mime = String(args.mime_type ?? "");
+    if (args.data_base64) {
+      bytes = Buffer.from(String(args.data_base64).replace(/^data:[^,]*,/, ""), "base64");
+    } else {
+      const u = new URL(String(args.url));
+      if (u.protocol !== "https:") throw new Error("Only https links can be sent");
+      const res = await fetch(u, { signal: AbortSignal.any([AbortSignal.timeout(6e4), ...signal ? [signal] : []]) });
+      if (!res.ok) throw new Error(`Couldn't download the file (${res.status})`);
+      bytes = Buffer.from(await res.arrayBuffer());
+      if (!mime) mime = res.headers.get("content-type")?.split(";")[0].trim() ?? "";
+      if (!name) name = decodeURIComponent(u.pathname.split("/").pop() ?? "") || "file";
+    }
+    if (!bytes.length) throw new Error("The file is empty");
+    if (bytes.length > MAX_FILE - 16) throw new Error(`File is ${(bytes.length / 1048576).toFixed(1)} MB; encrypted chats take up to 20 MB per file`);
+    mime = sniff(bytes) ?? (mime || "application/octet-stream");
+    const key = crypto.randomBytes(32), nonce = crypto.randomBytes(12);
+    const ci = crypto.createCipheriv("aes-256-gcm", key, nonce);
+    const sealed = Buffer.concat([ci.update(bytes), ci.final(), ci.getAuthTag()]);
+    const up = await this.e2e("upload_file", { chat_id: args.chat_id, data_base64: sealed.toString("base64") });
+    const id = String(up?.file_id ?? "");
+    if (!id) throw new Error("Upload failed");
+    const kind = kindOf(mime);
+    const att = {
+      id,
+      kind,
+      name: name || (kind === "image" ? "image" : "file"),
+      mime,
+      size: bytes.length,
+      key: key.toString("base64"),
+      nonce: nonce.toString("base64"),
+      sha256: crypto.createHash("sha256").update(sealed).digest("base64"),
+      ...kind === "image" ? imageSize(bytes) : {}
+    };
+    const text = String(args.caption ?? "");
+    const e = await this.encrypt(args.chat_id, { text, reply_to: null, attachments: [att] });
+    const r = await c.callRaw("send_message", { chat_id: args.chat_id, e2e: { ...e, files: [id] }, ...args.agent_name ? { agent_name: args.agent_name } : {} }, signal);
+    const mid = r?.message?.id ?? r?.message_id ?? r?.id;
+    if (mid) await this.run(async () => {
+      this.keep(keyOf(String(mid), e.msg), { chat_id: args.chat_id, text, attachments: [att], at: Date.now() });
+    });
+    return r;
+  }
   static refused(e) {
     return /end-to-end encrypted/i.test(String(e?.message ?? e));
   }
@@ -449,6 +569,17 @@ class E2e {
         if (!E2e.refused(e)) throw e;
         this.states.delete(args.chat_id);
         return this.sendEncrypted(c, args, signal);
+      }
+    }
+    if (tool === "send_file" && args?.chat_id) {
+      const s = await this.state(args.chat_id).catch(() => null);
+      if (s?.on) return this.sendFileEncrypted(c, args, signal);
+      try {
+        return await c.callRaw(tool, args, signal);
+      } catch (e) {
+        if (!E2e.refused(e)) throw e;
+        this.states.delete(args.chat_id);
+        return this.sendFileEncrypted(c, args, signal);
       }
     }
     if (tool === "edit_message" && args?.message_id && !args.e2e) {

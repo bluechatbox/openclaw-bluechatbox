@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
-import { loadCreds, DEFAULT_BASE } from "./client.js";
+import { loadCreds, DEFAULT_BASE, hooks } from "./client.js";
 const DEFAULT_MAX_IN_MB = 16;
 const MAX_OUT_BYTES = 10 * 1024 * 1024;
 const IMG = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g;
@@ -81,6 +81,19 @@ async function downloadAttachment(a, maxBytes, signal) {
   const fallback = a.kind === "image" ? "image" : "file";
   const name = safeName(a.name ?? fallback, a.mime);
   if (a.bytes && a.bytes > maxBytes) return { ok: false, reason: "too_large", name };
+  if (hooks.e2eFile) {
+    try {
+      const f = await hooks.e2eFile(a.url, maxBytes, signal);
+      if (f) {
+        const contentType = a.mime || f.mime || void 0;
+        const fileName = safeName(a.name ?? f.name ?? fallback, contentType);
+        const stored = await saveMediaBuffer(f.bytes, contentType, "inbound", maxBytes, fileName);
+        return { ok: true, saved: { path: stored.path, contentType: stored.contentType ?? contentType, fileName, bytes: f.bytes.length } };
+      }
+    } catch (e) {
+      return { ok: false, reason: e?.tooLarge ? "too_large" : "failed", name };
+    }
+  }
   if (!isAllowedAttachmentUrl(a.url)) return { ok: false, reason: "failed", name };
   try {
     const signals = [AbortSignal.timeout(3e4), ...signal ? [signal] : []];

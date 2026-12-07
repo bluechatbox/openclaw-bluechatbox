@@ -20,7 +20,7 @@ let ok = 0;
 const check = (cond, what) => { if (!cond) { console.error("FAIL:", what); process.exit(1); } ok++; console.log("ok:", what); };
 
 // ---- stand-in server ----
-const srv = { on: false, devices: new Map(), commits: [], welcomes: [], rows: [], seq: 0, wid: 0 };
+const srv = { on: false, devices: new Map(), commits: [], welcomes: [], rows: [], seq: 0, wid: 0, files: new Map() };
 const devs = (u) => srv.devices.get(u) ?? srv.devices.set(u, new Map()).get(u);
 function api(tool, a) {
   if (tool === "e2e") switch (a.action) {
@@ -38,10 +38,13 @@ function api(tool, a) {
       return { epoch: srv.commits.length };
     case "welcomes": return { welcomes: srv.welcomes.filter(w => w.device_id === a.device_id) };
     case "ack_welcome": srv.welcomes = srv.welcomes.filter(w => w.id !== a.id); return {};
+    case "upload_file": { const id = `f${++srv.wid}`; srv.files.set(id, a.data_base64); return { file_id: id, size: Buffer.from(a.data_base64, "base64").length }; }
+    case "file_url": return { url: `data:application/octet-stream;base64,${srv.files.get(a.file_id)}` };
   }
   if (tool === "send_message") {
     if (srv.on && !a.e2e) throw new Error("This chat is end-to-end encrypted…");
-    const row = { id: `m${++srv.seq}`, seq: srv.seq, chat_id: a.chat_id, user_id: AGENT, content: a.e2e ? "🔒 Encrypted message" : a.content, ...(a.e2e ? { e2e: { v: 2, ...a.e2e } } : {}) };
+    const row = { id: `m${++srv.seq}`, seq: srv.seq, chat_id: a.chat_id, user_id: AGENT, content: a.e2e ? "🔒 Encrypted message" : a.content,
+      ...(a.e2e ? { e2e: { v: 2, epoch: a.e2e.epoch, msg: a.e2e.msg } } : {}), ...(a.e2e?.files ? { e2e_files: a.e2e.files } : {}) };
     srv.rows.push(row); return { message: { id: row.id } };
   }
   if (tool === "edit_message") { const r = srv.rows.find(x => x.id === a.message_id); r.e2e = { v: 2, ...a.e2e }; return { ok: true }; }
@@ -112,6 +115,40 @@ after = ownerSend(SIDE, "in a side chat");
 r = await client.call("wait_for_messages", { after: after - 1 });
 check(r.messages[0].content === "in a side chat", "side chat message decrypts");
 
+// 4b. Files both ways.
+const crypto = await import("node:crypto");
+const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000300000002008060000005c72a87f0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082", "hex");
+await client.call("send_file", { chat_id: MAIN, data_base64: png.toString("base64"), filename: "chart.png", caption: "here's the chart" });
+row = srv.rows.at(-1);
+let body = ownerRead(row);
+let att = body.attachments?.[0];
+check(row.e2e_files?.length === 1 && att?.id === row.e2e_files[0] && body.text === "here's the chart", "agent's file goes out encrypted with its id in the clear");
+check(att.kind === "image" && att.mime === "image/png" && att.width === 48 && att.height === 32 && att.size === png.length, "file details inside (type, size, dimensions)");
+const sealed = Buffer.from(srv.files.get(att.id), "base64");
+check(crypto.createHash("sha256").update(sealed).digest("base64") === att.sha256, "checksum matches the uploaded bytes");
+const dc = crypto.createDecipheriv("aes-256-gcm", Buffer.from(att.key, "base64"), Buffer.from(att.nonce, "base64"));
+dc.setAuthTag(sealed.subarray(sealed.length - 16));
+check(Buffer.concat([dc.update(sealed.subarray(0, sealed.length - 16)), dc.final()]).equals(png), "owner decrypts the agent's file");
+// Owner sends a PDF.
+const pdf = Buffer.from("%PDF-1.4\n% a tiny test document\n");
+const k = crypto.randomBytes(32), nn = crypto.randomBytes(12);
+const ci = crypto.createCipheriv("aes-256-gcm", k, nn);
+const blob = Buffer.concat([ci.update(pdf), ci.final(), ci.getAuthTag()]);
+srv.files.set("fo1", blob.toString("base64"));
+ownerSync();
+const fmsg = b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, text: "", reply_to: null, attachments: [
+  { id: "fo1", kind: "file", name: "notes.pdf", mime: "application/pdf", size: pdf.length, key: k.toString("base64"), nonce: nn.toString("base64"),
+    sha256: crypto.createHash("sha256").update(blob).digest("base64") },
+  { id: "not-tied", kind: "file", name: "sneaky.pdf", key: k.toString("base64"), nonce: nn.toString("base64"), sha256: "x" }] }))));
+srv.rows.push({ id: `m${++srv.seq}`, seq: srv.seq, chat_id: MAIN, user_id: OWNER, content: "🔒 Encrypted message", e2e: { v: 2, epoch: Number(web.epoch(g)), msg: fmsg }, e2e_files: ["fo1"] });
+r = await client.call("wait_for_messages", { after: srv.seq - 1 });
+const content = r.messages[0].content;
+check(/^\[file:notes\.pdf\|\d+\|application\/pdf\]\(https:\/\/bluechatbox\.com\/e2e-file\//.test(content) && !content.includes("sneaky"), "owner's file shows as a file token; untied ids ignored");
+const link = content.match(/\((https:[^)]+)\)/)[1];
+const got = await e.fileFor(link, 1e6);
+check(got && got.bytes.equals(pdf) && got.mime === "application/pdf", "agent downloads, checks and decrypts the owner's file");
+check(await e.fileFor("https://bluechatbox.com/other", 1e6) === null, "other links aren't touched");
+
 // 5. Restart: state restored from disk.
 hooks.call = undefined;
 e = new E2e(client, creds);
@@ -139,6 +176,7 @@ r = await client.call("wait_for_messages", { after: after - 1 });
 check(r.messages[0].content === "after re-add", "new install decrypts after the owner re-adds it");
 r = await client.call("wait_for_messages", { after: 0 });
 check(r.messages.find(m => m.id === "m3")?.content.startsWith("🔒"), "older messages show as unreadable on the new install");
+check(r.messages.filter(m => m.e2e).every(m => m.content), "every encrypted row has something to show");
 
 console.log(`\nAll ${ok} checks passed.`);
 fs.rmSync(dir, { recursive: true, force: true });
