@@ -140,6 +140,14 @@ class Device {
     }
     /**
      * @param {Uint8Array | number[]} group_id
+     */
+    deleteGroup(group_id) {
+        const ptr0 = passArray8ToWasm0(group_id, wasm.__wbindgen_export3);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.device_deleteGroup(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * @param {Uint8Array | number[]} group_id
      * @param {Uint8Array | number[]} plaintext
      * @returns {Uint8Array}
      */

@@ -128,6 +128,7 @@ class E2e {
   lastOn;
   active = false;
   onChange;
+  onDevicesAdded;
   /** Call once when the channel starts. Turns encryption handling on if the owner's account has
    *  the feature; registers this install as a device so the owner can switch encryption on. */
   async start(signal) {
@@ -281,6 +282,20 @@ class E2e {
    *  that are gone. Creates the group if nobody has yet. False if we're not in it yet. */
   async sync(main, on, force = false) {
     const d = this.device, g = gid(main), now = Date.now();
+    const st = await this.state(main).catch(() => null);
+    if (st) {
+      const gen = Number(st.generation ?? 0);
+      this.st.gen ??= {};
+      if ((this.st.gen[main] ?? 0) !== gen) {
+        if (d.hasGroup(g)) {
+          d.deleteGroup(g);
+          this.log.info?.("bluechatbox e2e: encryption was restarted; joining the new group");
+        }
+        delete this.st.joined[main];
+        this.synced.delete(main);
+        this.st.gen[main] = gen;
+      }
+    }
     const last = this.synced.get(main) ?? { commits: 0, roster: 0 };
     if (!d.hasGroup(g)) {
       const r = await this.e2e("welcomes", { device_id: this.st.device_id });
@@ -364,6 +379,12 @@ class E2e {
         });
         d.applyPendingCommit(g);
         if (adds.length || gone.length) this.log.info?.(`bluechatbox e2e: ${adds.length} device(s) added, ${gone.length} removed`);
+        if (adds.length) {
+          try {
+            this.onDevicesAdded?.();
+          } catch {
+          }
+        }
         return;
       } catch (e) {
         d.clearPendingCommit(g);
@@ -442,7 +463,13 @@ class E2e {
             const body = JSON.parse(dec.decode(got.plaintext));
             if (body.chat_id && body.chat_id !== chat) throw new Error("wrong chat");
             const files = Array.isArray(o.e2e_files) ? o.e2e_files.map(String) : [];
-            const atts = Array.isArray(body.attachments) ? body.attachments.filter((a) => a && files.includes(String(a.id)) && a.key && a.nonce && a.sha256) : [];
+            let atts = Array.isArray(body.attachments) ? body.attachments.filter((a) => a && files.includes(String(a.id)) && a.key && a.nonce && a.sha256) : [];
+            if (!atts.length) {
+              for (const [k, v] of this.plain) if (k.startsWith(`${id}:`) && v.attachments?.length) {
+                atts = v.attachments;
+                break;
+              }
+            }
             p = {
               chat_id: chat,
               text: String(body.text ?? ""),
@@ -500,7 +527,12 @@ ${token}` : token;
     for (const k of ["streaming", "streaming_done"]) if (args[k] !== void 0) out[k] = args[k];
     const r = await c.callRaw("edit_message", out, signal);
     await this.run(async () => {
-      this.keep(keyOf(String(args.message_id), e.msg), { chat_id: chatId, text: String(args.content ?? ""), at: Date.now() });
+      let attachments;
+      for (const [k, v] of this.plain) if (k.startsWith(`${args.message_id}:`) && v.attachments?.length) {
+        attachments = v.attachments;
+        break;
+      }
+      this.keep(keyOf(String(args.message_id), e.msg), { chat_id: chatId, text: String(args.content ?? ""), ...attachments ? { attachments } : {}, at: Date.now() });
     });
     return r;
   }

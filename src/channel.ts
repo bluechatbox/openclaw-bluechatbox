@@ -402,7 +402,7 @@ export const bluechatboxPlugin: any = {
       // Tell BlueChatBox which newer features this plugin handles, so the owner's apps offer them.
       try { await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: true, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal); } catch {}
       // End-to-end encryption with the owner (when their account has it): encrypts and decrypts under client.call.
-      try { const e2e = new E2e(client, creds, ctx.log); e2e.onChange = () => { sc.side.jobsForce = true; }; await e2e.start(signal); } catch (e: any) { ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); }
+      try { const e2e = new E2e(client, creds, ctx.log); e2e.onChange = () => { sc.side.jobsForce = true; }; e2e.onDevicesAdded = () => { sc.side.jobsForce = true; void (async () => { for (const [id, ch] of sc.side.chats) { if (ch?.is_main || !ch?.title) continue; try { await client.call("set_chat_title", { chat_id: id, title: String(ch.title).slice(0, 60) }); } catch {} } })(); }; await e2e.start(signal); } catch (e: any) { ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); }
       const noteReaction = async (x: any) => {
         const user = x?.user ?? {};
         if (!sc.isOwnerChat(x?.chat_id) || !x?.message_id || !x?.emoji || user.is_agent) return;

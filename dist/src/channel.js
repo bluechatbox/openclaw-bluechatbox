@@ -445,6 +445,18 @@ const bluechatboxPlugin = {
         e2e.onChange = () => {
           sc.side.jobsForce = true;
         };
+        e2e.onDevicesAdded = () => {
+          sc.side.jobsForce = true;
+          void (async () => {
+            for (const [id, ch] of sc.side.chats) {
+              if (ch?.is_main || !ch?.title) continue;
+              try {
+                await client.call("set_chat_title", { chat_id: id, title: String(ch.title).slice(0, 60) });
+              } catch {
+              }
+            }
+          })();
+        };
         await e2e.start(signal);
       } catch (e) {
         ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`);

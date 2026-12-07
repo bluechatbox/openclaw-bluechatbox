@@ -24,7 +24,7 @@ const srv = { on: false, devices: new Map(), commits: [], welcomes: [], rows: []
 const devs = (u) => srv.devices.get(u) ?? srv.devices.set(u, new Map()).get(u);
 function api(tool, a) {
   if (tool === "e2e") switch (a.action) {
-    case "state": return { available: true, on: srv.on, group_chat_id: MAIN, epoch: srv.commits.length };
+    case "state": return { available: true, on: srv.on, group_chat_id: MAIN, epoch: srv.commits.length, generation: srv.gen ?? 0 };
     case "devices": return { devices: [...devs(a.user_id)].map(([device_id, kps]) => ({ device_id, unused: kps.length })) };
     case "publish_key_packages": { const l = devs(AGENT).get(a.device_id) ?? []; l.push(...a.packages); devs(AGENT).set(a.device_id, l); return { unused: l.length }; }
     case "forget_device": for (const m of srv.devices.values()) m.delete(a.device_id); return {};
@@ -156,6 +156,11 @@ const link = content.match(/\((https:[^)]+)\)/)[1];
 const got = await e.fileFor(link, 1e6);
 check(got && got.bytes.equals(pdf) && got.mime === "application/pdf", "agent downloads, checks and decrypts the owner's file");
 check(await e.fileFor("https://bluechatbox.com/other", 1e6) === null, "other links aren't touched");
+// The owner edits that post's caption: the edit carries only text; the file stays.
+const pdfRow = srv.rows.at(-1);
+pdfRow.e2e = { v: 2, epoch: Number(web.epoch(g)), msg: b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, text: "edited caption", reply_to: null })))) };
+r = await client.call("wait_for_messages", { after: pdfRow.seq - 1 });
+check(r.messages[0].content.startsWith("edited caption\n[file:notes.pdf|"), "owner's encrypted edit keeps the post's file");
 
 // 4c. Titles: side chats and jobs.
 const ownerTitle = (t) => { const b = JSON.parse(dec.decode(web.process(g, unb64(t.msg)).plaintext)); return b.chat_id === MAIN ? b : null; };
@@ -180,6 +185,15 @@ check(changed === false, "switching off is noticed (jobs get re-reported)");
 await client.call("report_scheduled_jobs", { jobs: [{ job_id: "j1", title: "Morning brief", schedule: "Every day at 8:00", paused: false }] });
 check(srv.jobs[0].title === "Morning brief", "jobs go plain again while off");
 srv.on = true; await e.state(MAIN, true);
+
+// 4d. Off and on again starts a new group (generation 1): the agent drops its copy and rejoins.
+srv.gen = 1; srv.commits = []; srv.welcomes = [];
+web.deleteGroup(g); web.createGroup(g);
+ownerSync();
+await e.state(MAIN, true);
+after = ownerSend(MAIN, "after restarting encryption");
+r = await client.call("wait_for_messages", { after: after - 1 });
+check(r.messages[0].content === "after restarting encryption", "follows a new generation: drops the old group and rejoins");
 
 // 5. Restart: state restored from disk.
 hooks.call = undefined;

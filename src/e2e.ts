@@ -29,8 +29,10 @@ const keyOf = (id: string, msg: string) => `${id}:${crypto.createHash("sha256").
 const PLACEHOLDER = "🔒 Encrypted message";
 const MAX_PLAIN = 5000;
 
-type ChatState = { available: boolean; on: boolean; group_chat_id?: string; epoch?: number };
-type Saved = { user_id: string; device_id: string; joined: Record<string, number> };
+type ChatState = { available: boolean; on: boolean; group_chat_id?: string; epoch?: number; generation?: number };
+// gen: per group, the server's `generation` our copy belongs to (missing = 0). Turning encryption
+// off and on again starts a new group with a new generation: our old copy is then dropped.
+type Saved = { user_id: string; device_id: string; joined: Record<string, number>; gen?: Record<string, number> };
 // A file inside an encrypted message (protocol: AES-256-GCM per file, key in the MLS message).
 type Att = { id: string; kind?: string; name?: string; mime?: string; size?: number; key: string; nonce: string; sha256: string; width?: number; height?: number; duration_ms?: number | null };
 type Plain = { chat_id: string; text: string | null; reply_to?: string | null; buttons?: unknown; attachments?: Att[]; failed?: "before_device" | "unreadable"; at: number };
@@ -124,6 +126,7 @@ export class E2e {
   private lastOn?: boolean;
   active = false;
   onChange?: (on: boolean) => void;
+  onDevicesAdded?: () => void;
 
   constructor(private c: BcbClient, private creds: Creds, private log: Log = {}) {}
 
@@ -257,6 +260,18 @@ export class E2e {
    *  that are gone. Creates the group if nobody has yet. False if we're not in it yet. */
   private async sync(main: string, on: boolean, force = false): Promise<boolean> {
     const d = this.device, g = gid(main), now = Date.now();
+    // Step 0: a new generation means the owner started the group afresh; drop our old copy.
+    const st = await this.state(main).catch(() => null);
+    if (st) {
+      const gen = Number(st.generation ?? 0);
+      this.st.gen ??= {};
+      if ((this.st.gen[main] ?? 0) !== gen) {
+        if (d.hasGroup(g)) { d.deleteGroup(g); this.log.info?.("bluechatbox e2e: encryption was restarted; joining the new group"); }
+        delete this.st.joined[main];
+        this.synced.delete(main);
+        this.st.gen[main] = gen;
+      }
+    }
     const last = this.synced.get(main) ?? { commits: 0, roster: 0 };
     if (!d.hasGroup(g)) {
       const r: any = await this.e2e("welcomes", { device_id: this.st.device_id });
@@ -333,6 +348,8 @@ export class E2e {
         });
         d.applyPendingCommit(g);
         if (adds.length || gone.length) this.log.info?.(`bluechatbox e2e: ${adds.length} device(s) added, ${gone.length} removed`);
+        // New devices can't read titles encrypted before they joined: let the channel send them again.
+        if (adds.length) { try { this.onDevicesAdded?.(); } catch {} }
         return;
       } catch (e: any) {
         d.clearPendingCommit(g);
@@ -403,9 +420,11 @@ export class E2e {
             if (body.chat_id && body.chat_id !== chat) throw new Error("wrong chat");
             // Only files the server tied to this message (e2e_files) count.
             const files: string[] = Array.isArray(o.e2e_files) ? o.e2e_files.map(String) : [];
-            const atts = Array.isArray(body.attachments)
+            let atts = Array.isArray(body.attachments)
               ? (body.attachments as Att[]).filter(a => a && files.includes(String(a.id)) && a.key && a.nonce && a.sha256)
               : [];
+            // An encrypted edit carries only the new text: the post keeps its files.
+            if (!atts.length) for (const [k, v] of this.plain) if (k.startsWith(`${id}:`) && v.attachments?.length) { atts = v.attachments; break; }
             p = { chat_id: chat, text: String(body.text ?? ""), reply_to: body.reply_to ?? null, ...(body.buttons ? { buttons: body.buttons } : {}),
                   ...(atts.length ? { attachments: atts } : {}), at: Date.now() };
           } catch {
@@ -459,7 +478,11 @@ export class E2e {
     const out: any = { message_id: args.message_id, e2e: e };
     for (const k of ["streaming", "streaming_done"]) if (args[k] !== undefined) out[k] = args[k];
     const r = await c.callRaw("edit_message", out, signal);
-    await this.run(async () => { this.keep(keyOf(String(args.message_id), e.msg), { chat_id: chatId, text: String(args.content ?? ""), at: Date.now() }); });
+    await this.run(async () => {
+      let attachments: Att[] | undefined;
+      for (const [k, v] of this.plain) if (k.startsWith(`${args.message_id}:`) && v.attachments?.length) { attachments = v.attachments; break; }
+      this.keep(keyOf(String(args.message_id), e.msg), { chat_id: chatId, text: String(args.content ?? ""), ...(attachments ? { attachments } : {}), at: Date.now() });
+    });
     return r;
   }
 

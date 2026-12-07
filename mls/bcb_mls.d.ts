@@ -12,6 +12,7 @@ export class Device {
     changeMembers(group_id: Uint8Array | number[], add: Uint8Array[], remove: Uint8Array[]): WasmCommit;
     clearPendingCommit(group_id: Uint8Array | number[]): void;
     createGroup(group_id: Uint8Array | number[]): void;
+    deleteGroup(group_id: Uint8Array | number[]): void;
     encrypt(group_id: Uint8Array | number[], plaintext: Uint8Array | number[]): Uint8Array;
     epoch(group_id: Uint8Array | number[]): bigint;
     export(): Uint8Array;
