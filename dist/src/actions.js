@@ -2,7 +2,7 @@ import { jsonResult } from "openclaw/plugin-sdk/channel-actions";
 import { BcbClient, loadCreds } from "./client.js";
 import { parseAttachments } from "./media.js";
 import * as sc from "./sidechats.js";
-const ACTIONS = ["read", "delete", "unsend", "pin", "unpin", "list-pins", "poll"];
+const ACTIONS = ["read", "delete", "unsend", "pin", "unpin", "list-pins", "poll", "poll-vote"];
 function str(p, ...keys) {
   for (const k of keys) {
     const v = p?.[k] ?? p?.[k.replace(/[A-Z]/g, (c) => "_" + c.toLowerCase())];
@@ -117,6 +117,16 @@ const bluechatboxActions = {
           ...ends ? { ends_after: ends } : {}
         });
         return jsonResult({ ok: true, messageId: r?.message?.id ?? r?.id, ...options.length > 10 ? { note: "BlueChatBox polls take up to 10 options; extra ones were dropped." } : {} });
+      }
+      case "poll-vote": {
+        const pollId = str(p, "pollId", "messageId", "message_id");
+        if (!pollId) throw new Error("poll-vote needs pollId (the poll message's id; read shows it).");
+        const ids = [...list(p, "pollOptionIds"), ...list(p, "pollOptionIndexes")].map(Number);
+        for (const v of [num(p, "pollOptionId"), num(p, "pollOptionIndex")]) if (v) ids.push(v);
+        const optionIds = [...new Set(ids.filter((n) => Number.isInteger(n) && n >= 1 && n <= 10))];
+        if (!optionIds.length) throw new Error("poll-vote needs pollOptionIndex (1-based) or pollOptionIds.");
+        await c.call("vote_poll", { message_id: pollId, option_ids: optionIds });
+        return jsonResult({ ok: true, voted: optionIds });
       }
     }
     throw new Error(`BlueChatBox does not support ${action}.`);
