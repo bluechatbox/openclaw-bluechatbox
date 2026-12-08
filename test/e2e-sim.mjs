@@ -20,7 +20,7 @@ let ok = 0;
 const check = (cond, what) => { if (!cond) { console.error("FAIL:", what); process.exit(1); } ok++; console.log("ok:", what); };
 
 // ---- stand-in server ----
-const srv = { on: false, devices: new Map(), commits: [], welcomes: [], rows: [], seq: 0, wid: 0, files: new Map(), chats: new Map(), jobs: [] };
+const srv = { opened: new Set(), viewOnce: new Set(), hiccup: false, on: false, devices: new Map(), commits: [], welcomes: [], rows: [], seq: 0, wid: 0, files: new Map(), chats: new Map(), jobs: [] };
 const devs = (u) => srv.devices.get(u) ?? srv.devices.set(u, new Map()).get(u);
 function api(tool, a) {
   if (tool === "e2e") switch (a.action) {
@@ -30,7 +30,7 @@ function api(tool, a) {
     case "forget_device": for (const m of srv.devices.values()) m.delete(a.device_id); return {};
     case "claim_key_package": { const l = devs(a.user_id).get(a.device_id); if (!l?.length) throw new Error("none left"); return { key_package: l.shift() }; }
     case "epoch": return { epoch: srv.commits.length };
-    case "commits_since": return { commits: srv.commits.map((commit, epoch) => ({ epoch, commit })).filter(c => c.epoch >= a.from_epoch) };
+    case "commits_since": if (srv.hiccup) { srv.hiccup = false; throw new Error("canceling statement due to statement timeout"); } return { commits: srv.commits.map((commit, epoch) => ({ epoch, commit })).filter(c => c.epoch >= a.from_epoch) };
     case "submit_commit":
       if (a.epoch !== srv.commits.length) throw new Error(`mls_epoch_conflict (${srv.commits.length})`);
       srv.commits.push(a.commit);
@@ -39,12 +39,14 @@ function api(tool, a) {
     case "welcomes": return { welcomes: srv.welcomes.filter(w => w.device_id === a.device_id) };
     case "ack_welcome": srv.welcomes = srv.welcomes.filter(w => w.id !== a.id); return {};
     case "upload_file": { const id = `f${++srv.wid}`; srv.files.set(id, a.data_base64); return { file_id: id, size: Buffer.from(a.data_base64, "base64").length }; }
-    case "file_url": return { url: `data:application/octet-stream;base64,${srv.files.get(a.file_id)}` };
+    case "open_view_once": { if (srv.opened.has(a.message_id)) throw new Error("You already opened this photo."); srv.opened.add(a.message_id); const row = srv.rows.find(r => r.id === a.message_id); return { url: `data:application/octet-stream;base64,${srv.files.get(row.e2e_files[0])}` }; }
+    case "file_url": if (srv.viewOnce.has(a.file_id)) throw new Error("view-once"); return { url: `data:application/octet-stream;base64,${srv.files.get(a.file_id)}` };
   }
   if (tool === "send_message") {
     if (srv.on && !a.e2e) throw new Error("This chat is end-to-end encrypted…");
     const row = { id: `m${++srv.seq}`, seq: srv.seq, chat_id: a.chat_id, user_id: AGENT, content: a.e2e ? "🔒 Encrypted message" : a.content,
-      ...(a.e2e ? { e2e: { v: 2, epoch: a.e2e.epoch, msg: a.e2e.msg } } : {}), ...(a.e2e?.files ? { e2e_files: a.e2e.files } : {}) };
+      ...(a.e2e ? { e2e: { v: 2, epoch: a.e2e.epoch, msg: a.e2e.msg } } : {}), ...(a.e2e?.files ? { e2e_files: a.e2e.files } : {}),
+      ...(a.e2e?.poll ? { poll_e2e: { options: a.e2e.poll.options, multiple: !!a.e2e.poll.multiple, ends_at: a.e2e.poll.ends_after ? "2026-12-08T00:00:00Z" : null } } : {}) };
     srv.rows.push(row); return { message: { id: row.id } };
   }
   if (tool === "new_chat") {
@@ -54,6 +56,7 @@ function api(tool, a) {
   }
   if (tool === "set_chat_title") { if (srv.on && !a.title_e2e) throw new Error("…its title must be too"); Object.assign(srv.chats.get(a.chat_id), { title: a.title ?? "", title_e2e: a.title_e2e }); return { ok: true }; }
   if (tool === "report_scheduled_jobs") { if (srv.on && a.jobs.some(j => j.title || !j.e2e)) throw new Error("…its title must be too"); srv.jobs = a.jobs; return { ok: true }; }
+  if (tool === "create_poll") { if (srv.on) throw new Error("This chat is end-to-end encrypted…"); return { message: { id: "plainpoll" } }; }
   if (tool === "list_owner_chats") return { chats: [...srv.chats.values()].map(c => structuredClone(c)) };
   if (tool === "edit_message") { const r = srv.rows.find(x => x.id === a.message_id); r.e2e = { v: 2, ...a.e2e }; return { ok: true }; }
   if (tool === "wait_for_messages") return { messages: srv.rows.filter(r => r.seq > (a.after ?? 0)).map(r => structuredClone(r)) };
@@ -161,6 +164,34 @@ const pdfRow = srv.rows.at(-1);
 pdfRow.e2e = { v: 2, epoch: Number(web.epoch(g)), msg: b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, text: "edited caption", reply_to: null })))) };
 r = await client.call("wait_for_messages", { after: pdfRow.seq - 1 });
 check(r.messages[0].content.startsWith("edited caption\n[file:notes.pdf|"), "owner's encrypted edit keeps the post's file");
+
+// 4b2. Polls, cards and view-once.
+r = await client.call("create_poll", { chat_id: MAIN, question: "Lunch?", options: ["Sushi", "Tacos"], multiple: true, ends_after: "24h" });
+row = srv.rows.at(-1); body = ownerRead(row);
+check(row.poll_e2e?.options === 2 && row.poll_e2e.multiple && body.poll?.question === "Lunch?" && body.poll.options[1].text === "Tacos" && body.text.startsWith("📊 Lunch?"), "agent's poll goes out encrypted (server sees only 2 options)");
+ownerSync();
+let pmsg = b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, text: "📊 Movie?\n• A\n• B\n• C", reply_to: null, poll: { question: "Movie?", options: [{ id: 1, text: "A" }, { id: 2, text: "B" }, { id: 3, text: "C" }], multiple: false }, location: { lat: 1.5, lng: 2.5, name: "Cafe" } }))));
+srv.rows.push({ id: `m${++srv.seq}`, seq: srv.seq, chat_id: MAIN, user_id: OWNER, content: "🔒 Encrypted message", e2e: { v: 2, epoch: Number(web.epoch(g)), msg: pmsg }, poll_e2e: { options: 3, multiple: false, ends_at: null } });
+r = await client.call("wait_for_messages", { after: srv.seq - 1 });
+check(r.messages[0].poll?.question === "Movie?" && r.messages[0].poll.options.length === 3 && r.messages[0].location?.name === "Cafe", "owner's encrypted poll and location card read as if plain");
+// View-once photo from the owner: opened once through its message.
+const vk = crypto.randomBytes(32), vn = crypto.randomBytes(12);
+const vc = crypto.createCipheriv("aes-256-gcm", vk, vn);
+const vblob = Buffer.concat([vc.update(png), vc.final(), vc.getAuthTag()]);
+srv.files.set("vo1", vblob.toString("base64")); srv.viewOnce.add("vo1");
+const vmsg = b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, text: "", reply_to: null, attachments: [{ id: "vo1", kind: "image", view_once: true, mime: "image/png", size: png.length, key: vk.toString("base64"), nonce: vn.toString("base64"), sha256: crypto.createHash("sha256").update(vblob).digest("base64") }] }))));
+srv.rows.push({ id: `m${++srv.seq}`, seq: srv.seq, chat_id: MAIN, user_id: OWNER, content: "🔒 Encrypted message", e2e: { v: 2, epoch: Number(web.epoch(g)), msg: vmsg }, e2e_files: ["vo1"], e2e_view_once: true });
+r = await client.call("wait_for_messages", { after: srv.seq - 1 });
+const vlink = r.messages[0].content.match(/\((https:[^)#]+)/)[1];
+const vgot = await e.fileFor(vlink, 1e6);
+check(vgot?.bytes.equals(png) && srv.opened.has(r.messages[0].id), "owner's view-once photo opened once through open_view_once and decrypted");
+// A server hiccup while syncing doesn't mark a message unreadable for good.
+after = ownerSend(MAIN, "after a hiccup");
+srv.hiccup = true; e.synced.clear();   // make the next read ask the server for commits
+r = await client.call("wait_for_messages", { after: after - 1 });
+const firstTry = r.messages[0].content;
+r = await client.call("wait_for_messages", { after: after - 1 });
+check(r.messages[0].content === "after a hiccup", `a message hit by a server hiccup decrypts on the next read (first try: ${firstTry.slice(0, 20)})`);
 
 // 4c. Titles: side chats and jobs.
 const ownerTitle = (t) => { const b = JSON.parse(dec.decode(web.process(g, unb64(t.msg)).plaintext)); return b.chat_id === MAIN ? b : null; };

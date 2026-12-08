@@ -271,7 +271,7 @@ class E2e {
     await this.e2e("publish_key_packages", {
       device_id: this.st.device_id,
       platform: "openclaw",
-      label: "OpenClaw",
+      label: `OpenClaw on ${{ darwin: "Mac", win32: "Windows", linux: "Linux" }[process.platform] ?? "a computer"}`,
       packages,
       ...unused === 0 ? { last_resort: b64(this.device.keyPackage()) } : {}
     });
@@ -445,7 +445,11 @@ class E2e {
     await this.run(async () => {
       await this.load();
       for (const [main, list] of byMain) {
-        const inGroup = await this.sync(main, false).catch(() => false);
+        let hiccup = false;
+        const inGroup = await this.sync(main, false).catch(() => {
+          hiccup = true;
+          return false;
+        });
         const g = gid(main);
         for (const { o, chat } of list) {
           const id = String(o.id ?? o.message_id), key = keyOf(id, o.e2e.msg);
@@ -457,7 +461,10 @@ class E2e {
           let p;
           try {
             if (!inGroup) throw new Error("not in group");
-            if (Number(o.e2e.epoch) > Number(this.device.epoch(g))) await this.sync(main, false, true);
+            if (Number(o.e2e.epoch) > Number(this.device.epoch(g))) await this.sync(main, false, true).catch((e) => {
+              hiccup = true;
+              throw e;
+            });
             const got = this.device.process(g, unb64(o.e2e.msg));
             if (got.kind !== "app" || !got.plaintext) throw new Error(got.kind);
             const body = JSON.parse(dec.decode(got.plaintext));
@@ -470,17 +477,28 @@ class E2e {
                 break;
               }
             }
+            const extra = {};
+            for (const k of ["location", "meeting_point", "contact"]) if (body[k] !== void 0) extra[k] = body[k];
+            if (body.poll && Array.isArray(body.poll.options) && (!o.poll_e2e || Number(o.poll_e2e.options) === body.poll.options.length)) {
+              extra.poll = { ...body.poll, ...o.poll_e2e?.multiple !== void 0 ? { multiple: !!o.poll_e2e.multiple } : {}, ...o.poll_e2e?.ends_at ? { ends_at: o.poll_e2e.ends_at } : {} };
+            }
             p = {
               chat_id: chat,
               text: String(body.text ?? ""),
               reply_to: body.reply_to ?? null,
               ...body.buttons ? { buttons: body.buttons } : {},
               ...atts.length ? { attachments: atts } : {},
+              ...Object.keys(extra).length ? { extra } : {},
               at: Date.now()
             };
           } catch {
             const joined = this.st.joined[main];
             p = { chat_id: chat, text: null, at: Date.now(), failed: joined === void 0 || Number(o.e2e.epoch) < joined ? "before_device" : "unreadable" };
+            if (hiccup) {
+              p.failed = "unreadable";
+              this.show(o, p);
+              continue;
+            }
           }
           this.keep(key, p);
           this.show(o, p);
@@ -492,7 +510,7 @@ class E2e {
     o.content = p.text ?? (p.failed === "before_device" ? "\u{1F512} Sent before this agent was added to the encrypted chat" : PLACEHOLDER);
     for (const a of p.attachments ?? []) {
       const url = linkFor(p.chat_id, a);
-      fileLinks.set(url, { chat: p.chat_id, a });
+      fileLinks.set(url, { chat: p.chat_id, a, mid: String(o.id ?? o.message_id ?? "") });
       const frag = a.width && a.height ? `#w=${a.width}&h=${a.height}` : "";
       const token = a.kind === "image" ? `![image](${url}${frag})` : `[file:${String(a.name ?? "file").replace(/[\]|]/g, "_")}|${Number(a.size ?? 0)}|${a.mime ?? ""}](${url}${frag})`;
       o.content = o.content ? `${o.content}
@@ -500,6 +518,7 @@ ${token}` : token;
     }
     if (p.reply_to && !o.reply_to) o.reply_to = p.reply_to;
     if (p.buttons && !o.buttons) o.buttons = p.buttons;
+    for (const [k, v] of Object.entries(p.extra ?? {})) if (o[k] === void 0 || o[k] === null) o[k] = v;
     o.e2e_plain = p.text !== null;
   }
   async sendEncrypted(c, args, signal) {
@@ -540,9 +559,9 @@ ${token}` : token;
   async fileFor(url, maxBytes, signal) {
     const hit = fileLinks.get(url.split("#")[0]);
     if (!hit) return null;
-    const { chat, a } = hit;
+    const { chat, a, mid } = hit;
     if ((a.size ?? 0) > maxBytes) throw Object.assign(new Error("too large"), { tooLarge: true });
-    const r = await this.e2e("file_url", { chat_id: chat, file_id: a.id });
+    const r = a.view_once && mid ? await this.e2e("open_view_once", { message_id: mid }) : await this.e2e("file_url", { chat_id: chat, file_id: a.id });
     const res = await fetch(String(r?.url ?? r), { signal: AbortSignal.any([AbortSignal.timeout(6e4), ...signal ? [signal] : []]), redirect: "error" });
     if (!res.ok) throw new Error(`download ${res.status}`);
     const enc2 = Buffer.from(await res.arrayBuffer());
@@ -688,6 +707,27 @@ ${token}` : token;
       return enc2();
     }
   }
+  /** create_poll to an encrypted chat: the question and options go inside; the server sees only how many options there are. */
+  async pollEncrypted(c, args, signal) {
+    const options = (args.options ?? []).map(String).slice(0, 10);
+    const multiple = !!args.multiple;
+    const poll = { question: String(args.question ?? ""), options: options.map((t, i) => ({ id: i + 1, text: t })), multiple };
+    const text = [`\u{1F4CA} ${poll.question}`, ...options.map((t) => `\u2022 ${t}`)].join("\n");
+    const e = await this.encrypt(args.chat_id, { text, reply_to: null, poll });
+    const r = await c.callRaw("send_message", {
+      chat_id: args.chat_id,
+      e2e: { ...e, poll: { options: options.length, multiple, ...args.ends_after ? { ends_after: args.ends_after } : {} } },
+      ...args.agent_name ? { agent_name: args.agent_name } : {}
+    }, signal);
+    const mid = r?.message?.id ?? r?.message_id ?? r?.id;
+    if (mid) {
+      this.sentChat.set(String(mid), args.chat_id);
+      await this.run(async () => {
+        this.keep(keyOf(String(mid), e.msg), { chat_id: args.chat_id, text, extra: { poll }, at: Date.now() });
+      });
+    }
+    return r;
+  }
   static refused(e) {
     return /end-to-end encrypted/i.test(String(e?.message ?? e));
   }
@@ -703,6 +743,17 @@ ${token}` : token;
         if (!E2e.refused(e)) throw e;
         this.states.delete(args.chat_id);
         return this.sendEncrypted(c, args, signal);
+      }
+    }
+    if (tool === "create_poll" && args?.chat_id) {
+      const s = await this.state(args.chat_id).catch(() => null);
+      if (s?.on) return this.pollEncrypted(c, args, signal);
+      try {
+        return await c.callRaw(tool, args, signal);
+      } catch (e) {
+        if (!E2e.refused(e)) throw e;
+        this.states.delete(args.chat_id);
+        return this.pollEncrypted(c, args, signal);
       }
     }
     if (tool === "send_file" && args?.chat_id) {

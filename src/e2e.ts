@@ -34,13 +34,14 @@ type ChatState = { available: boolean; on: boolean; group_chat_id?: string; epoc
 // off and on again starts a new group with a new generation: our old copy is then dropped.
 type Saved = { user_id: string; device_id: string; joined: Record<string, number>; gen?: Record<string, number> };
 // A file inside an encrypted message (protocol: AES-256-GCM per file, key in the MLS message).
-type Att = { id: string; kind?: string; name?: string; mime?: string; size?: number; key: string; nonce: string; sha256: string; width?: number; height?: number; duration_ms?: number | null };
-type Plain = { chat_id: string; text: string | null; reply_to?: string | null; buttons?: unknown; attachments?: Att[]; failed?: "before_device" | "unreadable"; at: number };
+type Att = { id: string; kind?: string; name?: string; mime?: string; size?: number; key: string; nonce: string; sha256: string; width?: number; height?: number; duration_ms?: number | null; view_once?: boolean };
+// extra: the body's cards (poll, location, meeting_point, contact), shown as if they were in the payload.
+type Plain = { chat_id: string; text: string | null; reply_to?: string | null; buttons?: unknown; attachments?: Att[]; extra?: Record<string, unknown>; failed?: "before_device" | "unreadable"; at: number };
 const MAX_FILE = 20 * 1024 * 1024;     // the MCP upload_file limit
 
 // Decrypted messages show their files as the usual content tokens with a stand-in link; media.ts asks
 // hooks.e2eFile for such a link and gets the decrypted bytes instead of downloading it.
-const fileLinks = new Map<string, { chat: string; a: Att }>();
+const fileLinks = new Map<string, { chat: string; a: Att; mid?: string }>();
 const linkFor = (chat: string, a: Att) => `https://bluechatbox.com/e2e-file/${chat}/${a.id}`;
 
 function imageSize(b: Buffer): { width?: number; height?: number } {
@@ -248,7 +249,7 @@ export class E2e {
     if (unused >= 5) return;
     const packages = Array.from({ length: 20 - unused }, () => b64(this.device.keyPackage()));
     await this.e2e("publish_key_packages", {
-      device_id: this.st.device_id, platform: "openclaw", label: "OpenClaw", packages,
+      device_id: this.st.device_id, platform: "openclaw", label: `OpenClaw on ${({ darwin: "Mac", win32: "Windows", linux: "Linux" } as Record<string, string>)[process.platform] ?? "a computer"}`, packages,
       ...(unused === 0 ? { last_resort: b64(this.device.keyPackage()) } : {}),
     });
   }
@@ -403,7 +404,9 @@ export class E2e {
     await this.run(async () => {
       await this.load();
       for (const [main, list] of byMain) {
-        const inGroup = await this.sync(main, false).catch(() => false);
+        // A server hiccup isn't a verdict: those messages are tried again on the next read, not saved as unreadable.
+        let hiccup = false;
+        const inGroup = await this.sync(main, false).catch(() => { hiccup = true; return false; });
         const g = gid(main);
         for (const { o, chat } of list) {
           const id = String(o.id ?? o.message_id), key = keyOf(id, o.e2e.msg);
@@ -412,7 +415,7 @@ export class E2e {
           let p: Plain;
           try {
             if (!inGroup) throw new Error("not in group");
-            if (Number(o.e2e.epoch) > Number(this.device.epoch(g))) await this.sync(main, false, true);
+            if (Number(o.e2e.epoch) > Number(this.device.epoch(g))) await this.sync(main, false, true).catch((e) => { hiccup = true; throw e; });
             const got = this.device.process(g, unb64(o.e2e.msg));
             if (got.kind !== "app" || !got.plaintext) throw new Error(got.kind);
             const body = JSON.parse(dec.decode(got.plaintext));
@@ -425,11 +428,19 @@ export class E2e {
               : [];
             // An encrypted edit carries only the new text: the post keeps its files.
             if (!atts.length) for (const [k, v] of this.plain) if (k.startsWith(`${id}:`) && v.attachments?.length) { atts = v.attachments; break; }
+            const extra: Record<string, unknown> = {};
+            for (const k of ["location", "meeting_point", "contact"]) if (body[k] !== undefined) extra[k] = body[k];
+            // A poll: the question and options are inside; when it ends comes from the clear poll_e2e. A poll whose
+            // option count doesn't match the server's is dropped.
+            if (body.poll && Array.isArray(body.poll.options) && (!o.poll_e2e || Number(o.poll_e2e.options) === body.poll.options.length)) {
+              extra.poll = { ...body.poll, ...(o.poll_e2e?.multiple !== undefined ? { multiple: !!o.poll_e2e.multiple } : {}), ...(o.poll_e2e?.ends_at ? { ends_at: o.poll_e2e.ends_at } : {}) };
+            }
             p = { chat_id: chat, text: String(body.text ?? ""), reply_to: body.reply_to ?? null, ...(body.buttons ? { buttons: body.buttons } : {}),
-                  ...(atts.length ? { attachments: atts } : {}), at: Date.now() };
+                  ...(atts.length ? { attachments: atts } : {}), ...(Object.keys(extra).length ? { extra } : {}), at: Date.now() };
           } catch {
             const joined = this.st.joined[main];
             p = { chat_id: chat, text: null, at: Date.now(), failed: joined === undefined || Number(o.e2e.epoch) < joined ? "before_device" : "unreadable" };
+            if (hiccup) { p.failed = "unreadable"; this.show(o, p); continue; }
           }
           this.keep(key, p);
           this.show(o, p);
@@ -443,7 +454,7 @@ export class E2e {
     // Files become the usual tokens (media.ts parses them), with stand-in links that hooks.e2eFile serves.
     for (const a of p.attachments ?? []) {
       const url = linkFor(p.chat_id, a);
-      fileLinks.set(url, { chat: p.chat_id, a });
+      fileLinks.set(url, { chat: p.chat_id, a, mid: String(o.id ?? o.message_id ?? "") });
       const frag = a.width && a.height ? `#w=${a.width}&h=${a.height}` : "";
       const token = a.kind === "image"
         ? `![image](${url}${frag})`
@@ -452,6 +463,7 @@ export class E2e {
     }
     if (p.reply_to && !o.reply_to) o.reply_to = p.reply_to;
     if (p.buttons && !o.buttons) o.buttons = p.buttons;
+    for (const [k, v] of Object.entries(p.extra ?? {})) if (o[k] === undefined || o[k] === null) o[k] = v;
     o.e2e_plain = p.text !== null;
   }
 
@@ -490,9 +502,12 @@ export class E2e {
   async fileFor(url: string, maxBytes: number, signal?: AbortSignal): Promise<{ bytes: Buffer; mime?: string; name?: string } | null> {
     const hit = fileLinks.get(url.split("#")[0]);
     if (!hit) return null;
-    const { chat, a } = hit;
+    const { chat, a, mid } = hit;
     if ((a.size ?? 0) > maxBytes) throw Object.assign(new Error("too large"), { tooLarge: true });
-    const r: any = await this.e2e("file_url", { chat_id: chat, file_id: a.id });
+    // A view-once photo can only be opened once, through its message (file_url refuses it).
+    const r: any = a.view_once && mid
+      ? await this.e2e("open_view_once", { message_id: mid })
+      : await this.e2e("file_url", { chat_id: chat, file_id: a.id });
     const res = await fetch(String(r?.url ?? r), { signal: AbortSignal.any([AbortSignal.timeout(60000), ...(signal ? [signal] : [])]), redirect: "error" });
     if (!res.ok) throw new Error(`download ${res.status}`);
     const enc = Buffer.from(await res.arrayBuffer());
@@ -625,6 +640,23 @@ export class E2e {
     }
   }
 
+  /** create_poll to an encrypted chat: the question and options go inside; the server sees only how many options there are. */
+  private async pollEncrypted(c: BcbClient, args: any, signal?: AbortSignal) {
+    const options: string[] = (args.options ?? []).map(String).slice(0, 10);
+    const multiple = !!args.multiple;
+    const poll = { question: String(args.question ?? ""), options: options.map((t, i) => ({ id: i + 1, text: t })), multiple };
+    const text = [`📊 ${poll.question}`, ...options.map(t => `• ${t}`)].join("\n");
+    const e = await this.encrypt(args.chat_id, { text, reply_to: null, poll });
+    const r = await c.callRaw("send_message", { chat_id: args.chat_id, e2e: { ...e, poll: { options: options.length, multiple, ...(args.ends_after ? { ends_after: args.ends_after } : {}) } },
+      ...(args.agent_name ? { agent_name: args.agent_name } : {}) }, signal);
+    const mid = r?.message?.id ?? r?.message_id ?? r?.id;
+    if (mid) {
+      this.sentChat.set(String(mid), args.chat_id);
+      await this.run(async () => { this.keep(keyOf(String(mid), e.msg), { chat_id: args.chat_id, text, extra: { poll }, at: Date.now() }); });
+    }
+    return r;
+  }
+
   private static refused(e: any) { return /end-to-end encrypted/i.test(String(e?.message ?? e)); }
 
   /** Every MCP tool call goes through here while encryption handling is active. */
@@ -638,6 +670,16 @@ export class E2e {
         if (!E2e.refused(e)) throw e;               // switched on in the last 30 s
         this.states.delete(args.chat_id);
         return this.sendEncrypted(c, args, signal);
+      }
+    }
+    if (tool === "create_poll" && args?.chat_id) {
+      const s = await this.state(args.chat_id).catch(() => null);
+      if (s?.on) return this.pollEncrypted(c, args, signal);
+      try { return await c.callRaw(tool, args, signal); }
+      catch (e) {
+        if (!E2e.refused(e)) throw e;
+        this.states.delete(args.chat_id);
+        return this.pollEncrypted(c, args, signal);
       }
     }
     if (tool === "send_file" && args?.chat_id) {
