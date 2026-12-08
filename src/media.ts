@@ -127,3 +127,15 @@ export function readLocalFile(p: string): { data: string; filename: string; mime
   if (st.size > MAX_OUT_BYTES) throw new Error(`File is ${(st.size / 1048576).toFixed(1)} MB; BlueChatBox accepts up to 10 MB per file`);
   return { data: fs.readFileSync(p).toString("base64"), filename: path.basename(p), mime: MIME_BY_EXT[path.extname(p).toLowerCase()] };
 }
+
+// A location or meeting-point card: its text is only "📍 Shared a location" (in encrypted chats there is no place name),
+// so the agent gets the coordinates and a map link from the card itself. Plain payload or decrypted body alike.
+export function placeText(m: any): string {
+  const loc = m?.location ?? m?.payload?.location;
+  const lat = Number(loc?.lat), lng = Number(loc?.lng);
+  if (!loc || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return "";
+  const what = (m?.meeting_point ?? m?.payload?.meeting_point) ? "Meeting point" : "Location";
+  const place = [loc.name, loc.address].filter((x: unknown) => typeof x === "string" && x.trim()).join(", ");
+  const a = lat.toFixed(6), b = lng.toFixed(6);
+  return `[${what}: ${a}, ${b}${place ? ` (${place})` : ""}, map: https://www.openstreetmap.org/?mlat=${a}&mlon=${b}#map=17/${a}/${b}]`;
+}

@@ -1,6 +1,6 @@
 import { jsonResult } from "openclaw/plugin-sdk/channel-actions";
 import { BcbClient, loadCreds } from "./client.js";
-import { parseAttachments } from "./media.js";
+import { parseAttachments, placeText } from "./media.js";
 import * as sc from "./sidechats.js";
 const ACTIONS = ["read", "delete", "unsend", "pin", "unpin", "list-pins", "poll", "poll-vote"];
 function str(p, ...keys) {
@@ -32,7 +32,10 @@ function endsAfter(hours) {
   return (steps.find(([h]) => hours <= h) ?? steps[steps.length - 1])[1];
 }
 function slim(m, agentName) {
-  const { text, items } = parseAttachments(String(m?.content ?? ""));
+  const parsed = parseAttachments(String(m?.content ?? ""));
+  const { items } = parsed, card = placeText(m);
+  const text = card ? parsed.text ? `${parsed.text}
+${card}` : card : parsed.text;
   return {
     id: m?.id ?? m?.message_id,
     seq: m?.seq,

@@ -5,7 +5,7 @@ import * as routingSdk from "openclaw/plugin-sdk/routing";
 import * as outboundSdk from "openclaw/plugin-sdk/channel-outbound";
 import * as payloadSdk from "openclaw/plugin-sdk/reply-payload";
 import * as systemEventSdk from "openclaw/plugin-sdk/system-event-runtime";
-import { parseAttachments, downloadAttachment, readLocalFile, DEFAULT_MAX_IN_MB } from "./media.js";
+import { parseAttachments, downloadAttachment, readLocalFile, DEFAULT_MAX_IN_MB, placeText } from "./media.js";
 import { E2e } from "./e2e.js";
 import { BcbClient, loadCreds, saveCreds } from "./client.js";
 import { lastInbound } from "./tools.js";
@@ -696,6 +696,9 @@ const bluechatboxPlugin = {
                 }
                 const raw = String(m.content ?? m.text ?? "");
                 let { text, items } = parseAttachments(raw);
+                const card = placeText(m);
+                if (card) text = text ? `${text}
+${card}` : card;
                 const answered = String(m.answered_button ?? "");
                 if (answered && sc.saved().asks[answered]) {
                   text = await sc.answerAsk(client, m, answered);
