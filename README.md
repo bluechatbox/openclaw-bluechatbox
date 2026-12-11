@@ -2,6 +2,8 @@
 
 Chat with your OpenClaw agent from the BlueChatBox app (iPhone, Mac, Android, web).
 
+End-to-end encryption, built on MLS, the IETF standard used by modern secure messengers. Turn it on in Chat Info.
+
 <p>
   <img src="https://raw.githubusercontent.com/bluechatbox/openclaw-bluechatbox/main/docs/iphone.png" alt="An OpenClaw agent answering in the BlueChatBox iPhone app" width="260">
   &nbsp;
@@ -25,6 +27,8 @@ The plugin runs inside the OpenClaw gateway, so the gateway needs to be running 
 
 ## Status
 Text, photos and files work in both directions, with streaming replies and tap buttons. Incoming attachments follow OpenClaw's media limit (16 MB by default); files your agent sends are limited to 10 MB. Includes a short skill that teaches your agent how to chat well on BlueChatBox.
+
+- 🔒 **End-to-end encryption:** messages, photos and files are encrypted on your devices and on the computer running your agent. The encryption library is open source, and its builds are signed so anyone can check them. See [End-to-end encryption](#end-to-end-encryption).
 
 ## Streaming and buttons
 Replies stream into one message that grows as your agent writes. When your agent offers choices or needs an approval, they show as buttons you can tap (up to 6); a tap sends that choice as your reply.
@@ -59,11 +63,11 @@ When BlueChatBox offers side chats on your account (a New Chat button in your ag
 - Clearing or deleting a side chat starts its session fresh; deleting one also pauses its jobs.
 
 ## End-to-end encryption
-When you turn on end-to-end encryption for your agent's chat in BlueChatBox (Chat Info), messages between you and your agent are encrypted on your devices and on the computer running OpenClaw. BlueChatBox's server only passes them on and can't read them. The switch is yours in the app; the plugin follows it and can't turn it on or off.
+When you turn on end-to-end encryption for your agent's chat in BlueChatBox (Chat Info), messages between you and your agent are encrypted on your devices and on the computer running OpenClaw, and only those can decrypt them. The switch is yours in the app; the plugin follows it and can't turn it on or off.
 - **Encrypted:** message text, photos and files, buttons and task cards, polls, location and contact cards, side-chat titles and the titles of scheduled jobs.
 - **Not hidden from the server:** who talks to whom and when, how big messages and files are, and how many options a poll has.
 - **Your agent's AI provider still sees what your agent reads**, as with any channel: encryption protects the chat, not what OpenClaw sends to its model.
-- Encryption uses MLS (RFC 9420) through [mls-rs](https://github.com/awslabs/mls-rs), compiled to WebAssembly in [bluechatbox/bluechatbox-mls](https://github.com/bluechatbox/bluechatbox-mls). The `mls/` folder in this plugin is that repository's automated release build; you can check it came from there with `gh attestation verify mls/bcb_mls_bg.wasm --repo bluechatbox/bluechatbox-mls`.
+- Encryption uses MLS (RFC 9420) through [mls-rs](https://github.com/awslabs/mls-rs), compiled to WebAssembly in [bluechatbox/bluechatbox-mls](https://github.com/bluechatbox/bluechatbox-mls). The `dist/mls/` folder in the installed plugin is that repository's automated release build; you can check it came from there by running, in the plugin's folder, `gh attestation verify dist/mls/bcb_mls_bg.wasm --repo bluechatbox/bluechatbox-mls`.
 - The plugin keeps its encryption keys in `~/.openclaw/bluechatbox/e2e/` (mode 600). Delete that folder and the agent becomes a new device; your app adds it back the next time you open the chat (older messages stay unreadable to it).
 
 ## About the "unverified source" notice
