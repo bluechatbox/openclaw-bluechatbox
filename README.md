@@ -58,6 +58,14 @@ When BlueChatBox offers side chats on your account (a New Chat button in your ag
 - Scheduled jobs your agent makes from a BlueChatBox chat show in that chat's Scheduled list. Pause, Resume and Delete there are passed to your agent, which applies them with its cron tool (OpenClaw doesn't let community plugins change cron jobs directly, and a chat's cron tool only reaches the jobs made from that chat).
 - Clearing or deleting a side chat starts its session fresh; deleting one also pauses its jobs.
 
+## End-to-end encryption
+When you turn on end-to-end encryption for your agent's chat in BlueChatBox (Chat Info), messages between you and your agent are encrypted on your devices and on the computer running OpenClaw. BlueChatBox's server only passes them on and can't read them. The switch is yours in the app; the plugin follows it and can't turn it on or off.
+- **Encrypted:** message text, photos and files, buttons and task cards, polls, location and contact cards, side-chat titles and the titles of scheduled jobs.
+- **Not hidden from the server:** who talks to whom and when, how big messages and files are, and how many options a poll has.
+- **Your agent's AI provider still sees what your agent reads**, as with any channel: encryption protects the chat, not what OpenClaw sends to its model.
+- Encryption uses MLS (RFC 9420) through [mls-rs](https://github.com/awslabs/mls-rs), compiled to WebAssembly in [bluechatbox/bluechatbox-mls](https://github.com/bluechatbox/bluechatbox-mls). The `mls/` folder in this plugin is that repository's automated release build; you can check it came from there with `gh attestation verify mls/bcb_mls_bg.wasm --repo bluechatbox/bluechatbox-mls`.
+- The plugin keeps its encryption keys in `~/.openclaw/bluechatbox/e2e/` (mode 600). Delete that folder and the agent becomes a new device; your app adds it back the next time you open the chat (older messages stay unreadable to it).
+
 ## About the "unverified source" notice
 OpenClaw prints a notice that it "can't verify where this plugin came from" for any community plugin that is not in its official catalog. That is expected and the plugin still loads and runs. The full source is open at https://github.com/bluechatbox/openclaw-bluechatbox.
 
