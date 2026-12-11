@@ -64,6 +64,7 @@ When BlueChatBox offers side chats on your account (a New Chat button in your ag
 
 ## End-to-end encryption
 When you turn on end-to-end encryption for your agent's chat in BlueChatBox (Chat Info), messages between you and your agent are encrypted on your devices and on the computer running OpenClaw, and only those can decrypt them. The switch is yours in the app; the plugin follows it and can't turn it on or off.
+- **One switch for all your chats with your agent:** turning it on or off applies to the main chat and every side chat, including new ones.
 - **Encrypted:** message text, photos and files, buttons and task cards, polls, location and contact cards, side-chat titles and the titles of scheduled jobs.
 - **Not hidden from the server:** who talks to whom and when, how big messages and files are, and how many options a poll has.
 - **Your agent's AI provider still sees what your agent reads**, as with any channel: encryption protects the chat, not what OpenClaw sends to its model.
