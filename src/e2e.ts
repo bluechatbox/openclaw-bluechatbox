@@ -169,6 +169,34 @@ export class E2e {
     })();
   }
 
+  // ---- re-sending after the owner switches encryption on or off --------------------------------
+  // On every switch the server marks the pair; the plugin then re-sends what's still live (its job
+  // list and the cards of running tasks) in the new mode, and clears the mark (resync_done).
+
+  /** Chats whose owner switched encryption since we last re-sent: [{chat_id, on, since}]. */
+  async resyncPending(): Promise<{ chat_id: string; on: boolean; since: string }[]> {
+    const r: any = await this.e2e("resync_pending");
+    return Array.isArray(r?.chats) ? r.chats : Array.isArray(r) ? r : [];
+  }
+
+  /** Fresh state for the pair and, when encryption is on, the new group joined. False while we
+   *  aren't in the new group yet (the owner's app adds us); the caller tries again later. */
+  async prepareResync(): Promise<boolean> {
+    this.states.clear();
+    const s = await this.state(this.creds.ownerChatId!, true);
+    if (!s.on) return true;
+    if (!s.group_chat_id) return false;
+    return this.run(async () => { await this.load(); return this.sync(s.group_chat_id!, true, true); });
+  }
+
+  async resyncDone(chatId: string, since?: string): Promise<boolean> {
+    const r: any = await this.e2e("resync_done", { chat_id: chatId, ...(since ? { since } : {}) });
+    return !!r?.cleared;
+  }
+
+  /** The chat of a message we sent, so a later edit can be encrypted even if the post went out plain. */
+  noteChat(messageId: string, chatId: string) { if (messageId && chatId) this.sentChat.set(messageId, chatId); }
+
   // ---- state ---------------------------------------------------------------------------------
 
   /** Serialises everything that touches the MLS state, and saves it after each step. */

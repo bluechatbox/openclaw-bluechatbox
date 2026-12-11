@@ -413,11 +413,12 @@ const bluechatboxPlugin = {
         started_at: new Date(t.started).toISOString(),
         ...status === "running" && t.step ? { step: t.step } : {}
       });
-      const editCard = async (t, status) => {
+      const editCard = async (t, status, strict = false) => {
         if (!t.card) return;
         try {
           await client.call("edit_message", { message_id: t.card, content: cardText(t, status), task: cardTask(t, status) });
         } catch (e) {
+          if (strict) throw e;
           dbg("task card update", String(e?.message ?? e));
         }
       };
@@ -440,8 +441,36 @@ const bluechatboxPlugin = {
         await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: true, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal);
       } catch {
       }
+      let e2eRef;
+      let resyncBusy = false;
+      const resync = async (items) => {
+        const e = e2eRef;
+        if (!e?.active || resyncBusy || signal.aborted) return;
+        resyncBusy = true;
+        try {
+          const list = Array.isArray(items) && items.length ? items : await e.resyncPending();
+          for (const it of list) {
+            if (!await e.prepareResync()) {
+              dbg("resync: not in the new group yet");
+              continue;
+            }
+            if (sc.side.on) {
+              const jobs = await sc.collectJobs();
+              if (jobs) await client.call("report_scheduled_jobs", { jobs }, signal);
+            }
+            for (const t of running.values()) if (t.card && !t.done && !t.stopped && !t.ended) await editCard(t, "running", true);
+            await e.resyncDone(String(it.chat_id), it.since ? String(it.since) : void 0);
+            ctx.log?.info?.(`bluechatbox: encryption switched ${it.on ? "on" : "off"}; re-sent scheduled jobs and running tasks`);
+          }
+        } catch (err) {
+          ctx.log?.warn?.(`bluechatbox e2e resync: ${err?.message ?? err}`);
+        } finally {
+          resyncBusy = false;
+        }
+      };
       try {
         const e2e = new E2e(client, creds, ctx.log);
+        e2eRef = e2e;
         e2e.onChange = () => {
           sc.side.jobsForce = true;
         };
@@ -458,6 +487,7 @@ const bluechatboxPlugin = {
           })();
         };
         await e2e.start(signal);
+        void resync();
       } catch (e) {
         ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`);
       }
@@ -578,6 +608,9 @@ const bluechatboxPlugin = {
           await endSession(chatId);
           for (const j of jobs) await jobAction("job.pause", String(j.id), void 0, j.name);
           sc.side.jobsForce = true;
+        } else if (kind === "e2e.resync") {
+          void resync();
+          return;
         } else if (kind === "task.stop") {
           const mid = String(ev.message_id ?? ""), tid = String(ev.task_id ?? "");
           for (const t of running.values()) if (mid && t.card === mid || tid && t.id === tid) await stopTask(t);
@@ -650,6 +683,7 @@ const bluechatboxPlugin = {
               ...sc.side.on ? { include_chat_events: true, ...typeof sc.saved().eventsAfter === "number" ? { chat_events_after: sc.saved().eventsAfter } : {} } : {}
             }, signal);
             backoff = 1e3;
+            if (Array.isArray(r?.e2e_resync) && r.e2e_resync.length) void resync(r.e2e_resync);
             for (const ev of r?.chat_events ?? []) {
               try {
                 await onChatEvent(ev);
@@ -882,6 +916,7 @@ ${card}` : card;
                     const r2 = await client.call("send_message", { chat_id: chatId, content: cardText(task, "running"), task: cardTask(task, "running") }, signal);
                     task.card = messageIdOf(r2);
                     task.sent = task.step;
+                    e2eRef?.noteChat(String(task.card ?? ""), chatId);
                   } catch (e) {
                     dbg("task card", String(e?.message ?? e));
                     return;
@@ -897,6 +932,7 @@ ${card}` : card;
                           include_chat_events: true,
                           ...typeof sc.saved().eventsAfter === "number" ? { chat_events_after: sc.saved().eventsAfter } : {}
                         }, signal);
+                        if (Array.isArray(r2?.e2e_resync) && r2.e2e_resync.length) void resync(r2.e2e_resync);
                         for (const ev of r2?.chat_events ?? []) {
                           try {
                             await onChatEvent(ev);

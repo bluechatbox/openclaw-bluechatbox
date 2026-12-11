@@ -38,6 +38,8 @@ function api(tool, a) {
       return { epoch: srv.commits.length };
     case "welcomes": return { welcomes: srv.welcomes.filter(w => w.device_id === a.device_id) };
     case "ack_welcome": srv.welcomes = srv.welcomes.filter(w => w.id !== a.id); return {};
+    case "resync_pending": return { chats: srv.resync ? [structuredClone(srv.resync)] : [] };
+    case "resync_done": { const hit = !!srv.resync && (!a.since || srv.resync.since <= a.since); if (hit) srv.resync = null; return { cleared: hit }; }
     case "upload_file": { const id = `f${++srv.wid}`; srv.files.set(id, a.data_base64); return { file_id: id, size: Buffer.from(a.data_base64, "base64").length }; }
     case "open_view_once": { if (srv.opened.has(a.message_id)) throw new Error("You already opened this photo."); srv.opened.add(a.message_id); const row = srv.rows.find(r => r.id === a.message_id); return { url: `data:application/octet-stream;base64,${srv.files.get(row.e2e_files[0])}` }; }
     case "file_url": if (srv.viewOnce.has(a.file_id)) throw new Error("view-once"); return { url: `data:application/octet-stream;base64,${srv.files.get(a.file_id)}` };
@@ -218,10 +220,24 @@ check(srv.jobs[0].title === "Morning brief", "jobs go plain again while off");
 srv.on = true; await e.state(MAIN, true);
 
 // 4d. Off and on again starts a new group (generation 1): the agent drops its copy and rejoins.
-srv.gen = 1; srv.commits = []; srv.welcomes = [];
+// A running task card posted while off is re-sent encrypted; the switch is marked until the agent re-sends.
+srv.on = false; e.states?.clear?.();
+await client.call("send_message", { chat_id: MAIN, content: "⏳ Working on: plain card", task: { id: "t1", status: "running" } });
+const card = srv.rows.at(-1);
+check(card.content === "⏳ Working on: plain card" && !card.e2e, "a task card posted while off goes out plain");
+e.noteChat(card.id, MAIN);
+srv.resync = { chat_id: MAIN, on: false, since: "2026-12-10T10:00:00Z" };
+check(await e.prepareResync() === true, "switched off: ready to re-send at once");
+srv.on = true; srv.gen = 1; srv.commits = []; srv.welcomes = [];
+srv.resync = { chat_id: MAIN, on: true, since: "2026-12-10T10:01:00Z" };
+check((await e.resyncPending())[0]?.since === "2026-12-10T10:01:00Z", "resync_pending lists the switch");
 web.deleteGroup(g); web.createGroup(g);
 ownerSync();
-await e.state(MAIN, true);
+check(await e.prepareResync() === true, "switched on: joins the owner's new group from the welcome, then is ready");
+await client.call("edit_message", { message_id: card.id, content: "⏳ Working on: plain card", task: { id: "t1", status: "running", step: "Reading" } });
+check(card.e2e && ownerRead(srv.rows.find(x => x.id === card.id)).task?.step === "Reading", "the running card is re-sent encrypted for the new group");
+check(await e.resyncDone(MAIN, "2026-12-10T10:00:30Z") === false && srv.resync, "an older 'since' doesn't clear a newer switch");
+check(await e.resyncDone(MAIN, "2026-12-10T10:01:00Z") === true && !srv.resync, "resync_done clears the mark");
 after = ownerSend(MAIN, "after restarting encryption");
 r = await client.call("wait_for_messages", { after: after - 1 });
 check(r.messages[0].content === "after restarting encryption", "follows a new generation: drops the old group and rejoins");

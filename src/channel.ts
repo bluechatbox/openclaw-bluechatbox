@@ -380,10 +380,10 @@ export const bluechatboxPlugin: any = {
       };
       const cardTask = (t: any, status: string) => ({ id: t.id, title: t.title, status, started_at: new Date(t.started).toISOString(),
         ...(status === "running" && t.step ? { step: t.step } : {}) });
-      const editCard = async (t: any, status: string) => {
+      const editCard = async (t: any, status: string, strict = false) => {
         if (!t.card) return;
         try { await client.call("edit_message", { message_id: t.card, content: cardText(t, status), task: cardTask(t, status) }); }
-        catch (e: any) { dbg("task card update", String(e?.message ?? e)); }
+        catch (e: any) { if (strict) throw e; dbg("task card update", String(e?.message ?? e)); }
       };
       const stopTask = async (t: any) => {
         dbg("stop task", { id: t.id, done: t.done, ended: t.ended });
@@ -402,7 +402,27 @@ export const bluechatboxPlugin: any = {
       // Tell BlueChatBox which newer features this plugin handles, so the owner's apps offer them.
       try { await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: true, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal); } catch {}
       // End-to-end encryption with the owner (when their account has it): encrypts and decrypts under client.call.
-      try { const e2e = new E2e(client, creds, ctx.log); e2e.onChange = () => { sc.side.jobsForce = true; }; e2e.onDevicesAdded = () => { sc.side.jobsForce = true; void (async () => { for (const [id, ch] of sc.side.chats) { if (ch?.is_main || !ch?.title) continue; try { await client.call("set_chat_title", { chat_id: id, title: String(ch.title).slice(0, 60) }); } catch {} } })(); }; await e2e.start(signal); } catch (e: any) { ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); }
+      // When the owner switches encryption on or off, re-send what's still live in the new mode: the job
+      // list and the cards of running tasks. Marked on the server, so it also happens after a restart.
+      let e2eRef: E2e | undefined;
+      let resyncBusy = false;
+      const resync = async (items?: any[]) => {
+        const e = e2eRef;
+        if (!e?.active || resyncBusy || signal.aborted) return;
+        resyncBusy = true;
+        try {
+          const list = Array.isArray(items) && items.length ? items : await e.resyncPending();
+          for (const it of list) {
+            if (!(await e.prepareResync())) { dbg("resync: not in the new group yet"); continue; }
+            if (sc.side.on) { const jobs = await sc.collectJobs(); if (jobs) await client.call("report_scheduled_jobs", { jobs }, signal); }
+            for (const t of running.values()) if (t.card && !t.done && !t.stopped && !t.ended) await editCard(t, "running", true);
+            await e.resyncDone(String(it.chat_id), it.since ? String(it.since) : undefined);
+            ctx.log?.info?.(`bluechatbox: encryption switched ${it.on ? "on" : "off"}; re-sent scheduled jobs and running tasks`);
+          }
+        } catch (err: any) { ctx.log?.warn?.(`bluechatbox e2e resync: ${err?.message ?? err}`); }
+        finally { resyncBusy = false; }
+      };
+      try { const e2e = new E2e(client, creds, ctx.log); e2eRef = e2e; e2e.onChange = () => { sc.side.jobsForce = true; }; e2e.onDevicesAdded = () => { sc.side.jobsForce = true; void (async () => { for (const [id, ch] of sc.side.chats) { if (ch?.is_main || !ch?.title) continue; try { await client.call("set_chat_title", { chat_id: id, title: String(ch.title).slice(0, 60) }); } catch {} } })(); }; await e2e.start(signal); void resync(); } catch (e: any) { ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); }
       const noteReaction = async (x: any) => {
         const user = x?.user ?? {};
         if (!sc.isOwnerChat(x?.chat_id) || !x?.message_id || !x?.emoji || user.is_agent) return;
@@ -494,6 +514,9 @@ export const bluechatboxPlugin: any = {
           await endSession(chatId);
           for (const j of jobs) await jobAction("job.pause", String(j.id), undefined, j.name);
           sc.side.jobsForce = true;
+        } else if (kind === "e2e.resync") {
+          void resync();
+          return;
         } else if (kind === "task.stop") {
           const mid = String(ev.message_id ?? ""), tid = String(ev.task_id ?? "");
           for (const t of running.values()) if ((mid && t.card === mid) || (tid && t.id === tid)) await stopTask(t);
@@ -549,6 +572,7 @@ export const bluechatboxPlugin: any = {
               ...(sc.side.on ? { include_chat_events: true, ...(typeof sc.saved().eventsAfter === "number" ? { chat_events_after: sc.saved().eventsAfter } : {}) } : {}),
             }, signal);
             backoff = 1000;
+            if (Array.isArray((r as any)?.e2e_resync) && (r as any).e2e_resync.length) void resync((r as any).e2e_resync);
             for (const ev of (r as any)?.chat_events ?? []) { try { await onChatEvent(ev); } catch (e: any) { ctx.log?.warn?.(`bluechatbox chat event ${ev?.type}: ${e?.message ?? e}`); } }
             if (typeof (r as any)?.chat_events_after === "number" && (r as any).chat_events_after !== sc.saved().eventsAfter) {
               sc.saved().eventsAfter = (r as any).chat_events_after; sc.persist();
@@ -709,7 +733,7 @@ export const bluechatboxPlugin: any = {
                 if (task.done) return;
                 try {
                   const r: any = await client.call("send_message", { chat_id: chatId, content: cardText(task, "running"), task: cardTask(task, "running") }, signal);
-                  task.card = messageIdOf(r); task.sent = task.step;
+                  task.card = messageIdOf(r); task.sent = task.step; e2eRef?.noteChat(String(task.card ?? ""), chatId);
                 } catch (e: any) { dbg("task card", String(e?.message ?? e)); return; }
                 running.set(task.id, task);
                 const stops = (async () => {
@@ -720,6 +744,7 @@ export const bluechatboxPlugin: any = {
                         after_seq_by_chat: Object.fromEntries(chats.map(c => [c, 2147483647])), timeout_seconds: 8, include_chat_events: true,
                         ...(typeof sc.saved().eventsAfter === "number" ? { chat_events_after: sc.saved().eventsAfter } : {}),
                       }, signal);
+                      if (Array.isArray(r?.e2e_resync) && r.e2e_resync.length) void resync(r.e2e_resync);
                       for (const ev of r?.chat_events ?? []) { try { await onChatEvent(ev); } catch {} }
                       if (typeof r?.chat_events_after === "number") { sc.saved().eventsAfter = r.chat_events_after; sc.persist(); }
                     } catch {}
