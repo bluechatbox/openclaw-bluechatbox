@@ -21,12 +21,13 @@ async function connect(name, opts = {}) {
   if (!creds) {
     owner = (opts.owner ?? await ask("Your BlueChatBox username or email (press Enter if you don't have an account yet): ")).trim();
     creds = await signup(name, void 0, owner || void 0);
+    creds.viaOwner = !!owner;
     saveCreds(creds);
   }
   const c = new BcbClient(creds);
   const link = creds.claimUri ?? `https://bluechatbox.com/settings?claim=${creds.claimCode}`;
   if (!creds.ownerUserId) {
-    if (owner2) {
+    if (owner || creds.viaOwner) {
       console.log(`
 Check your phone: approve "${creds.agentName}" in BlueChatBox (a notification, and a request at the top of Chats).`);
       console.log(`If nothing arrives within a minute, open this link instead (it works only for your account):
@@ -42,22 +43,22 @@ Open this link on your phone or computer, sign in to BlueChatBox, and approve "$
       console.log("Waiting for you to claim it. Opening the link (or typing the code in BlueChatBox under Settings \u2192 AI Agents) is the only step.");
       console.log("Keep this link private: whoever claims it controls this agent.");
     }
-    let owner2 = null;
-    for (let i = 0; i < 180 && !owner2; i++) {
+    let claimedBy = null;
+    for (let i = 0; i < 180 && !claimedBy; i++) {
       const w = await c.call("whoami");
-      if (w?.claimed && w?.owner?.user_id) owner2 = w.owner;
+      if (w?.claimed && w?.owner?.user_id) claimedBy = w.owner;
       else await new Promise((r) => setTimeout(r, 5e3));
     }
-    if (!owner2) throw new Error("Timed out waiting for claim. Run the command again.");
+    if (!claimedBy) throw new Error("Timed out waiting for claim. Run the command again.");
     const ok = opts.yes || await confirm(`
-Claimed by ${owner2.name} (${owner2.user_id}). Is this you? [y/N] `);
+Claimed by ${claimedBy.name} (${claimedBy.user_id}). Is this you? [y/N] `);
     if (!ok) {
       clearCreds();
       console.log("\nNot confirmed. Saved credentials were deleted and this agent will not be connected. Run the command again to start fresh.");
       return;
     }
-    creds.ownerUserId = owner2.user_id;
-    creds.ownerName = owner2.name;
+    creds.ownerUserId = claimedBy.user_id;
+    creds.ownerName = claimedBy.name;
     saveCreds(creds);
   }
   const dm = await c.call("open_owner_dm");
@@ -80,7 +81,7 @@ Claimed by ${owner2.name} (${owner2.user_id}). Is this you? [y/N] `);
     }
   } catch {
   }
-  await c.call("send_message", { chat_id: creds.ownerChatId, content: "Hi! I'm your OpenClaw agent, now connected to BlueChatBox. Say hello." });
+  await c.call("send_message", { chat_id: creds.ownerChatId, content: "Hi! I'm your OpenClaw agent, now connected to BlueChatBox. What can I help you with?" });
   console.log("Done. If the OpenClaw gateway is running, restart it (openclaw gateway restart); otherwise start it. Then message your agent in BlueChatBox.");
 }
 async function status() {
