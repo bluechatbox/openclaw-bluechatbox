@@ -32,7 +32,7 @@ const MAX_PLAIN = 5000;
 type ChatState = { available: boolean; on: boolean; group_chat_id?: string; epoch?: number; generation?: number };
 // gen: per group, the server's `generation` our copy belongs to (missing = 0). Turning encryption
 // off and on again starts a new group with a new generation: our old copy is then dropped.
-type Saved = { user_id: string; device_id: string; joined: Record<string, number>; gen?: Record<string, number> };
+type Saved = { user_id: string; device_id: string; joined: Record<string, number>; gen?: Record<string, number>; created?: Record<string, boolean> };
 // A file inside an encrypted message (protocol: AES-256-GCM per file, key in the MLS message).
 type Att = { id: string; kind?: string; name?: string; mime?: string; size?: number; key: string; nonce: string; sha256: string; width?: number; height?: number; duration_ms?: number | null; view_once?: boolean };
 // extra: the body's cards (poll, location, meeting_point, contact), shown as if they were in the payload.
@@ -302,6 +302,29 @@ export class E2e {
       }
     }
     const last = this.synced.get(main) ?? { commits: 0, roster: 0 };
+    for (let attempt = 0; ; attempt++) {
+      if (!(await this.joinOrCreate(main, on))) return false;
+      if (force || attempt || now - last.commits > 3000) {
+        // Commits we missed, in order (skipped if we looked a moment ago).
+        if (!(await this.applyCommits(main))) {
+          if (attempt) return false;
+          continue;  // our own group clashed with the real one: dropped, join from the welcome
+        }
+        last.commits = now;
+      }
+      break;
+    }
+    if (on && (force || now - last.roster > 60_000)) {
+      await this.reconcile(main);
+      last.roster = now;
+    }
+    this.synced.set(main, last);
+    return true;
+  }
+
+  /** In the group: joined from a waiting welcome, or created by us if nobody has yet. */
+  private async joinOrCreate(main: string, on: boolean): Promise<boolean> {
+    const d = this.device, g = gid(main);
     if (!d.hasGroup(g)) {
       const r: any = await this.e2e("welcomes", { device_id: this.st.device_id });
       for (const w of (Array.isArray(r) ? r : r?.welcomes ?? [])) {
@@ -317,28 +340,39 @@ export class E2e {
       if (epoch > 0 || !on) return false;          // someone else made it: we wait to be added
       d.createGroup(g);
       this.st.joined[main] = 0;
+      (this.st.created ??= {})[main] = true;
     }
-    // Commits we missed, in order (skipped if we looked a moment ago).
-    if (force || now - last.commits > 3000) {
-      await this.applyCommits(main);
-      last.commits = now;
-    }
-    if (on && (force || now - last.roster > 60_000)) {
-      await this.reconcile(main);
-      last.roster = now;
-    }
-    this.synced.set(main, last);
     return true;
   }
 
-  private async applyCommits(main: string) {
+  /** A group we created ourselves that another member's group won over (both started it at once,
+   *  right after the owner switched encryption on): drop ours. True if dropped. */
+  private dropOwnGroup(main: string): boolean {
+    const d = this.device, g = gid(main);
+    const freshOwn = this.st.joined[main] === 0 && d.hasGroup(g) && Number(d.epoch(g)) === 0;
+    if (!this.st.created?.[main] && !freshOwn) return false;
+    if (d.hasGroup(g)) d.deleteGroup(g);
+    delete this.st.created?.[main];
+    delete this.st.joined[main];
+    this.log.info?.("bluechatbox e2e: the owner's app started the encrypted chat at the same time; joining theirs");
+    return true;
+  }
+
+  /** Commits we missed, in order. False if our own group turned out not to be the real one (it was
+   *  dropped; the caller joins from the welcome). */
+  private async applyCommits(main: string): Promise<boolean> {
     const d = this.device, g = gid(main);
     for (;;) {
       const r: any = await this.e2e("commits_since", { chat_id: main, from_epoch: Number(d.epoch(g)) });
       const commits: { epoch: number; commit: string }[] = Array.isArray(r) ? r : r?.commits ?? [];
-      if (!commits.length) return;
-      for (const c of commits) if (c.epoch === Number(d.epoch(g))) d.process(g, unb64(c.commit));
-      if (commits.length < 500) return;
+      if (!commits.length) return true;
+      for (const c of commits) {
+        if (c.epoch !== Number(d.epoch(g))) continue;
+        try { d.process(g, unb64(c.commit)); }
+        catch (e) { if (this.dropOwnGroup(main)) return false; throw e; }
+        delete this.st.created?.[main];  // someone else's commit applied: it's the real group
+      }
+      if (commits.length < 500) return true;
     }
   }
 
@@ -376,6 +410,7 @@ export class E2e {
           ...(welcome ? { welcomes: adds.map(a => ({ user_id: a.m.user, device_id: a.m.device, welcome })) } : {}),
         });
         d.applyPendingCommit(g);
+        delete this.st.created?.[main];
         if (adds.length || gone.length) this.log.info?.(`bluechatbox e2e: ${adds.length} device(s) added, ${gone.length} removed`);
         // New devices can't read titles encrypted before they joined: let the channel send them again.
         if (adds.length) { try { this.onDevicesAdded?.(); } catch {} }
@@ -383,7 +418,8 @@ export class E2e {
       } catch (e: any) {
         d.clearPendingCommit(g);
         if (!String(e?.message ?? e).includes("mls_epoch_conflict")) throw e;
-        await this.applyCommits(main);      // someone else committed first: take theirs, try again
+        // Someone else committed first: take theirs, try again (unless our own group lost the race).
+        if (!(await this.applyCommits(main))) return;
       }
     }
   }

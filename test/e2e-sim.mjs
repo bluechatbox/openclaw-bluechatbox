@@ -29,7 +29,7 @@ function api(tool, a) {
     case "publish_key_packages": { const l = devs(AGENT).get(a.device_id) ?? []; l.push(...a.packages); devs(AGENT).set(a.device_id, l); return { unused: l.length }; }
     case "forget_device": for (const m of srv.devices.values()) m.delete(a.device_id); return {};
     case "claim_key_package": { const l = devs(a.user_id).get(a.device_id); if (!l?.length) throw new Error("none left"); return { key_package: l.shift() }; }
-    case "epoch": return { epoch: srv.commits.length };
+    case "epoch": { const res = { epoch: srv.commits.length }; const f = srv.afterEpoch; srv.afterEpoch = null; f?.(); return res; }
     case "commits_since": if (srv.hiccup) { srv.hiccup = false; throw new Error("canceling statement due to statement timeout"); } return { commits: srv.commits.map((commit, epoch) => ({ epoch, commit })).filter(c => c.epoch >= a.from_epoch) };
     case "submit_commit":
       if (a.epoch !== srv.commits.length) throw new Error(`mls_epoch_conflict (${srv.commits.length})`);
@@ -241,6 +241,19 @@ check(await e.resyncDone(MAIN, "2026-12-10T10:01:00Z") === true && !srv.resync, 
 after = ownerSend(MAIN, "after restarting encryption");
 r = await client.call("wait_for_messages", { after: after - 1 });
 check(r.messages[0].content === "after restarting encryption", "follows a new generation: drops the old group and rejoins");
+
+// 4e. Race: right after the switch the agent finds no group and starts its own, while the owner's app
+// creates the real one and adds the agent (its commit lands first). The agent drops its own and joins.
+srv.on = false; e.states?.clear?.();
+srv.on = true; srv.gen = 2; srv.commits = []; srv.welcomes = [];
+srv.afterEpoch = () => { web.deleteGroup(g); web.createGroup(g); ownerSync(); };
+await e.state(MAIN, true);
+await e.prepareResync();
+after = ownerSend(MAIN, "after the race");
+r = await client.call("wait_for_messages", { after: after - 1 });
+check(r.messages[0].content === "after the race", "drops its own group and joins the owner's (race after the switch)");
+await client.call("send_message", { chat_id: MAIN, content: "reply after race" });
+check(ownerRead(srv.rows.at(-1)).text === "reply after race", "the owner reads its reply after the race");
 
 // 5. Restart: state restored from disk.
 hooks.call = undefined;
