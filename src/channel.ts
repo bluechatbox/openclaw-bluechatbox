@@ -406,6 +406,15 @@ export const bluechatboxPlugin: any = {
       // list and the cards of running tasks. Marked on the server, so it also happens after a restart.
       let e2eRef: E2e | undefined;
       let resyncBusy = false;
+      const resynced = new Set<string>();   // chat|since already handled (the event and a poll can both list one switch)
+      // Side-chat titles this agent can read, sent again in the current mode (the owner's device that
+      // switched may not be able to read them all, e.g. one added after a title was set).
+      const resendTitles = async () => {
+        for (const [id, ch] of sc.side.chats) {
+          if (ch?.is_main || !ch?.title) continue;
+          try { await client.call("set_chat_title", { chat_id: id, title: String(ch.title).slice(0, 60) }); } catch {}
+        }
+      };
       const resync = async (items?: any[]) => {
         const e = e2eRef;
         if (!e?.active || resyncBusy || signal.aborted) return;
@@ -413,16 +422,22 @@ export const bluechatboxPlugin: any = {
         try {
           const list = Array.isArray(items) && items.length ? items : await e.resyncPending();
           for (const it of list) {
+            const key = `${it.chat_id}|${it.since ?? ""}`;
+            if (resynced.has(key)) continue;
             if (!(await e.prepareResync())) { dbg("resync: not in the new group yet"); continue; }
-            if (sc.side.on) { const jobs = await sc.collectJobs(); if (jobs) await client.call("report_scheduled_jobs", { jobs }, signal); }
+            if (sc.side.on) {
+              const jobs = await sc.collectJobs(); if (jobs) await client.call("report_scheduled_jobs", { jobs }, signal);
+              await sc.refreshChats(client, signal); await resendTitles();
+            }
             for (const t of running.values()) if (t.card && !t.done && !t.stopped && !t.ended) await editCard(t, "running", true);
             await e.resyncDone(String(it.chat_id), it.since ? String(it.since) : undefined);
+            resynced.add(key);
             ctx.log?.info?.(`bluechatbox: encryption switched ${it.on ? "on" : "off"}; re-sent scheduled jobs and running tasks`);
           }
         } catch (err: any) { ctx.log?.warn?.(`bluechatbox e2e resync: ${err?.message ?? err}`); }
         finally { resyncBusy = false; }
       };
-      try { const e2e = new E2e(client, creds, ctx.log); e2eRef = e2e; e2e.onChange = () => { sc.side.jobsForce = true; }; e2e.onDevicesAdded = () => { sc.side.jobsForce = true; void (async () => { for (const [id, ch] of sc.side.chats) { if (ch?.is_main || !ch?.title) continue; try { await client.call("set_chat_title", { chat_id: id, title: String(ch.title).slice(0, 60) }); } catch {} } })(); }; await e2e.start(signal); void resync(); } catch (e: any) { ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); }
+      try { const e2e = new E2e(client, creds, ctx.log); e2eRef = e2e; e2e.onChange = () => { sc.side.jobsForce = true; }; e2e.onDevicesAdded = () => { sc.side.jobsForce = true; void resendTitles(); }; await e2e.start(signal); void resync(); } catch (e: any) { ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); }
       const noteReaction = async (x: any) => {
         const user = x?.user ?? {};
         if (!sc.isOwnerChat(x?.chat_id) || !x?.message_id || !x?.emoji || user.is_agent) return;
