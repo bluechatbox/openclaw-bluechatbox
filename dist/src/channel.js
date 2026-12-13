@@ -765,7 +765,8 @@ ${card}` : card;
                   items = [];
                 }
                 if (!text && items.length === 0) continue;
-                if (group && !m.decision && (m.sender?.is_agent || !gr.addressed(m, text))) {
+                const ownerCommand = group && fromOwner && /^\/[a-z]/i.test(text.trim());
+                if (group && !m.decision && !ownerCommand && (m.sender?.is_agent || !gr.addressed(m, text))) {
                   noteToAgent(chatId, `${senderName}${m.sender?.is_agent ? " (an AI agent)" : ""} in the group: ${text.slice(0, 1e3)}${items.length ? " [with a photo or file]" : ""}`, `bluechatbox:group:${id}`);
                   if (!signal.aborted) {
                     creds.cursors = { ...after };

@@ -639,7 +639,9 @@ export const bluechatboxPlugin: any = {
               if (!text && items.length === 0) continue;
               // In a group: answer only when addressed. Everything else, and other agents' messages, is
               // passed to the agent as quiet context for that group's session.
-              if (group && !m.decision && (m.sender?.is_agent || !gr.addressed(m, text))) {
+              // The owner's own slash commands (/new, /status…) count as addressed: a command can't start with a name.
+              const ownerCommand = group && fromOwner && /^\/[a-z]/i.test(text.trim());
+              if (group && !m.decision && !ownerCommand && (m.sender?.is_agent || !gr.addressed(m, text))) {
                 noteToAgent(chatId, `${senderName}${m.sender?.is_agent ? " (an AI agent)" : ""} in the group: ${text.slice(0, 1000)}${items.length ? " [with a photo or file]" : ""}`, `bluechatbox:group:${id}`);
                 if (!signal.aborted) { creds.cursors = { ...after }; try { saveCreds(creds); } catch {} }
                 continue;
