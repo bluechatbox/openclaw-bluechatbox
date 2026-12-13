@@ -87,6 +87,9 @@ function summarize(toolName: string, params: any): string {
 
 // Tools that only talk inside the conversation (replying, reacting) need no asking: chatting does not.
 const CHAT_ONLY = new Set(["message", "react", "bluechatbox_react", "bluechatbox_choices"]);
+// OpenClaw's tool loader: it only fetches a tool's description so the model can call it, and the real
+// call that follows is checked. Asking the owner about it would mean two cards for one request.
+const NOT_AN_ACTION = new Set(["tool_search"]);
 
 /** OpenClaw's before_tool_call hook. Returns a block for a non-owner group turn the owner hasn't allowed. */
 export async function gate(event: any, ctx: any): Promise<{ block: true; blockReason: string } | undefined> {
@@ -94,6 +97,7 @@ export async function gate(event: any, ctx: any): Promise<{ block: true; blockRe
   if (!run || run.fromOwner) return undefined;                     // not a BlueChatBox group turn, or the owner's own
   const tool = String(event?.toolName ?? "");
   if (!tool) return { block: true, blockReason: "Only your owner can make you use tools in this group." };
+  if (NOT_AN_ACTION.has(tool)) return undefined;
   if (CHAT_ONLY.has(tool) && (tool !== "message" || isReplyHere(event?.params, run.chatId))) return undefined;
   const c = state.client;
   if (!c) return { block: true, blockReason: "Only your owner can make you use tools in this group right now." };

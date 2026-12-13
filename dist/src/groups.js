@@ -61,11 +61,13 @@ function summarize(toolName, params) {
   return (s ? `${toolName}: ${s}` : toolName).slice(0, 200);
 }
 const CHAT_ONLY = /* @__PURE__ */ new Set(["message", "react", "bluechatbox_react", "bluechatbox_choices"]);
+const NOT_AN_ACTION = /* @__PURE__ */ new Set(["tool_search"]);
 async function gate(event, ctx) {
   const run = ctx?.sessionKey ? state.runs.get(String(ctx.sessionKey)) : void 0;
   if (!run || run.fromOwner) return void 0;
   const tool = String(event?.toolName ?? "");
   if (!tool) return { block: true, blockReason: "Only your owner can make you use tools in this group." };
+  if (NOT_AN_ACTION.has(tool)) return void 0;
   if (CHAT_ONLY.has(tool) && (tool !== "message" || isReplyHere(event?.params, run.chatId))) return void 0;
   const c = state.client;
   if (!c) return { block: true, blockReason: "Only your owner can make you use tools in this group right now." };

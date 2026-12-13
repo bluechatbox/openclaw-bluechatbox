@@ -47,6 +47,7 @@ r = await gr.gate({ toolName: "read", params: { path: "a.txt" } }, { sessionKey:
 check(r?.block, "if asking fails, the call stays blocked");
 const n = asks.length;
 check(await gr.gate({ toolName: "react", params: {} }, { sessionKey: KEY }) === undefined && asks.length === n, "reacting is just talking: no asking");
+check(await gr.gate({ toolName: "tool_search", params: { query: "select:mcp__openclaw__exec" } }, { sessionKey: KEY }) === undefined && asks.length === n, "loading a tool's description (tool_search) is not an action: no asking");
 check((await gr.gate({ toolName: "message", params: { action: "send", target: "telegram:123" } }, { sessionKey: KEY }))?.block, "sending a message somewhere else is checked");
 
 // A queued owner message doesn't turn a non-owner run into the owner's.
