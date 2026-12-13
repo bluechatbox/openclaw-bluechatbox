@@ -180,12 +180,16 @@ async function gate(event, ctx) {
   }
   return { block: true, blockReason: `Your owner doesn't allow ${tool} for ${run.name}${r?.reason ? ` (${r.reason})` : ""}. Tell ${run.name} politely that you can't do that for them.` };
 }
+const normTarget = (v) => typeof v === "string" ? v.trim().replace(/^bluechatbox:/i, "").replace(/^group:/i, "").trim().toLowerCase() : typeof v === "number" ? String(v) : "";
+const DEST_KEYS = ["target", "to", "chatId", "chat_id", "channelId", "threadId", "messageThreadId", "thread_id", "conversationId"];
 function isReplyHere(params, chatId) {
   const p = params ?? {};
   const action = String(p.action ?? "send");
   if (!["send", "reply", "react"].includes(action)) return false;
-  const target = String(p.target ?? p.to ?? p.chatId ?? p.chat_id ?? "");
-  return !target || target.includes(chatId);
+  if (p.channel && String(p.channel).toLowerCase() !== "bluechatbox") return false;
+  const here = chatId.toLowerCase();
+  const fields = [...DEST_KEYS.map((k) => p[k]), p.payload?.threadId].map(normTarget).filter(Boolean);
+  return fields.every((f) => f === here);
 }
 function onEvent(ev) {
   const kind = String(ev?.type ?? "");
@@ -222,6 +226,7 @@ export {
   knownGroup,
   nonOwnerSession,
   nonOwnerTurnIn,
+  normTarget,
   noteSeen,
   noteSent,
   onEvent,

@@ -269,6 +269,20 @@ function payloadMedia(out) {
 }
 function chatFor(p, creds) {
   if (!sc.side.mainChatId && creds?.ownerChatId) sc.side.mainChatId = creds.ownerChatId;
+  const named = [p?.threadId, p?.messageThreadId, p?.payload?.threadId, p?.to, p?.target].map(gr.normTarget).filter(Boolean);
+  const group = gr.groupChatOf(p?.sessionKey);
+  const known = (x) => sc.isOwnerChat(x) || gr.knownGroup(x) ? x : "";
+  if (group) {
+    const others = [...new Set(named.filter((x) => x !== group.toLowerCase()))];
+    if (!others.length) return group;
+    if (gr.nonOwnerSession(p?.sessionKey)) throw new Error("From a group, you can only send messages in that group.");
+    const dest = [...new Set(others.map(known))];
+    if (dest.length !== 1 || !dest[0]) throw new Error("Couldn't tell which BlueChatBox chat to send to, so nothing was sent.");
+    return dest[0];
+  }
+  const groups = [...new Set(named.filter((x) => gr.knownGroup(x)))];
+  if (groups.length > 1 || groups.length === 1 && named.some((x) => x !== groups[0] && sc.isOwnerChat(x))) throw new Error("Couldn't tell which BlueChatBox chat to send to, so nothing was sent.");
+  if (groups.length === 1) return groups[0];
   return sc.resolveChat(p?.threadId, p?.messageThreadId, p?.payload?.threadId, p?.to, p?.target, sc.chatFromSessionKey(p?.sessionKey)) || creds.ownerChatId;
 }
 const basePlugin = createChatChannelPlugin({
@@ -363,7 +377,7 @@ const bluechatboxPlugin = {
     ...basePlugin.agentPrompt,
     messageToolCapabilities: () => ["inlineButtons"],
     messageToolHints: () => [
-      sc.side.on ? "BlueChatBox chats are all with your owner: the main chat and any side chats (one per topic). Leave the target empty to act on the chat you're in." : "BlueChatBox has one chat, with your owner. For read, delete, pin, unpin, list-pins and poll, leave the target empty: they always act on this chat.",
+      sc.side.on ? "Your BlueChatBox chats with your owner are the main chat and any side chats (one per topic); groups have other people in them. Leave the target empty to act on the chat you're in." : "Your BlueChatBox chat with your owner is private; groups have other people in them. For read, delete, pin, unpin, list-pins and poll, leave the target empty: they act on the chat you're in.",
       "To search the chat use the bluechatbox_search tool; to change one of your messages use bluechatbox_edit. Use messageId for delete/pin (ids come from read or search). You can edit or delete only your own messages, within 10 minutes of sending."
     ]
   },
@@ -374,12 +388,15 @@ const bluechatboxPlugin = {
   messaging: {
     inferTargetChatType: () => "direct",
     targetResolver: {
-      hint: "All BlueChatBox chats are with your owner. Leave the target as the owner chat; a side chat's id or title picks that chat.",
+      hint: "Leave the target empty to answer in the chat you're in (a group answers in that group). Your owner's chats: the main chat, or a side chat by its id or title.",
       looksLikeId: () => true,
       resolveTarget: async (p) => {
         const c = loadCreds();
         if (!c?.ownerChatId) return null;
         const raw = String(p?.input ?? p?.raw ?? p?.target ?? p ?? "").replace(/^bluechatbox:/i, "").trim();
+        const g = gr.normTarget(raw);
+        if (g && gr.knownGroup(g)) return { to: g, kind: "group", display: "BlueChatBox group", source: "normalized" };
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(g) && !sc.isOwnerChat(g)) return null;
         let id = sc.resolveChat(raw);
         if (id === sc.side.mainChatId && raw && sc.side.on) {
           for (const [cid, ch] of sc.side.chats) if (!ch?.is_main && String(ch?.title ?? "").toLowerCase() === raw.toLowerCase()) id = cid;
@@ -1221,7 +1238,9 @@ ${body}`;
     }
   }
 };
+const _chatFor = chatFor;
 export {
+  _chatFor,
   bcbBullets,
   bluechatboxPlugin,
   dbg,

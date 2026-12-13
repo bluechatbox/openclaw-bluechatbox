@@ -2,6 +2,7 @@ import { jsonResult } from "openclaw/plugin-sdk/channel-actions";
 import { BcbClient, loadCreds } from "./client.js";
 import { parseAttachments, placeText } from "./media.js";
 import * as sc from "./sidechats.js";
+import * as gr from "./groups.js";
 const ACTIONS = ["read", "delete", "unsend", "pin", "unpin", "list-pins", "poll", "poll-vote"];
 function str(p, ...keys) {
   for (const k of keys) {
@@ -52,7 +53,10 @@ function setup(ctx) {
   const creds = loadCreds();
   if (!creds?.ownerChatId) throw new Error("BlueChatBox is not connected yet. Run: openclaw bluechatbox connect");
   const p = ctx?.params ?? {}, t = ctx?.toolContext ?? {};
-  const chatId = sc.resolveChat(p.threadId, p.to, p.target, p.channelId, t.currentThreadTs, t.currentChannelId, sc.chatFromSessionKey(ctx?.sessionKey ?? t.sessionKey)) || creds.ownerChatId;
+  const sk = ctx?.sessionKey ?? t.sessionKey;
+  if (gr.nonOwnerSession(sk)) throw new Error("Only your owner can ask for this in a group.");
+  const group = gr.groupChatOf(sk);
+  const chatId = group ?? (sc.resolveChat(p.threadId, p.to, p.target, p.channelId, t.currentThreadTs, t.currentChannelId, sc.chatFromSessionKey(sk)) || creds.ownerChatId);
   return { c: new BcbClient(creds), chatId, agentName: creds.agentName };
 }
 const bluechatboxActions = {

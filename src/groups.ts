@@ -225,12 +225,19 @@ export async function gate(event: any, ctx: any): Promise<{ block: true; blockRe
 }
 
 // The message tool replying in the same group is just talking; sending anywhere else is not.
+// Every field that picks where a message goes must be empty or name this group exactly.
+export const normTarget = (v: unknown): string =>
+  typeof v === "string" ? v.trim().replace(/^bluechatbox:/i, "").replace(/^group:/i, "").trim().toLowerCase()
+  : typeof v === "number" ? String(v) : "";
+const DEST_KEYS = ["target", "to", "chatId", "chat_id", "channelId", "threadId", "messageThreadId", "thread_id", "conversationId"];
 function isReplyHere(params: any, chatId: string): boolean {
   const p = params ?? {};
   const action = String(p.action ?? "send");
   if (!["send", "reply", "react"].includes(action)) return false;
-  const target = String(p.target ?? p.to ?? p.chatId ?? p.chat_id ?? "");
-  return !target || target.includes(chatId);
+  if (p.channel && String(p.channel).toLowerCase() !== "bluechatbox") return false;
+  const here = chatId.toLowerCase();
+  const fields = [...DEST_KEYS.map(k => p[k]), p.payload?.threadId].map(normTarget).filter(Boolean);
+  return fields.every(f => f === here);
 }
 
 /** The owner answered (action.decided) or the request ran out (action.expired): queue a note for the agent. */

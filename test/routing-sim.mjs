@@ -1,0 +1,31 @@
+// Offline test of where sends from OpenClaw go (channel.ts chatFor): a group session stays in its group.
+// Run after `npm run build`: node test/routing-sim.mjs
+import path from "node:path"; import fs from "node:fs"; import os from "node:os";
+process.env.OPENCLAW_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "bcb-routing-sim-"));
+const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const gr = await import(path.join(root, "dist/src/groups.js"));
+const sc = await import(path.join(root, "dist/src/sidechats.js"));
+const { _chatFor } = await import(path.join(root, "dist/src/channel.js"));
+let ok = 0;
+const check = (c, what) => { if (!c) { console.error("FAIL:", what); process.exit(1); } ok++; console.log("ok:", what); };
+const throws = (f) => { try { f(); return false; } catch { return true; } };
+const MAIN = "11111111-1111-1111-1111-111111111111", G = "22222222-2222-2222-2222-222222222222", OTHER = "33333333-3333-3333-3333-333333333333";
+const creds = { ownerChatId: MAIN };
+sc.side.mainChatId = MAIN;
+const KEY = `agent:main:bluechatbox:group:${G}`;
+gr.setup({ call: async () => ({}) }, { userId: "a" });
+gr.noteSeen(G, "m1");
+gr.startRun(KEY, { chatId: G, userId: "bob", name: "Bob", fromOwner: false });
+check(_chatFor({ sessionKey: KEY }, creds) === G, "no target from a group session: that group, not the owner's chat");
+check(_chatFor({ sessionKey: KEY, to: `bluechatbox:${G}` }, creds) === G, "the group named exactly: that group");
+check(throws(() => _chatFor({ sessionKey: KEY, to: MAIN }, creds)), "someone else's group turn can't send to the owner's chat");
+check(throws(() => _chatFor({ sessionKey: KEY, to: G, threadId: MAIN }, creds)), "conflicting fields are refused");
+gr.endRun(KEY);
+gr.startRun(KEY, { chatId: G, userId: "owner", name: "Tony", fromOwner: true });
+check(_chatFor({ sessionKey: KEY, to: MAIN }, creds) === MAIN, "on the owner's own turn, the owner's chat named exactly is fine");
+check(throws(() => _chatFor({ sessionKey: KEY, to: OTHER }, creds)), "an unknown chat is refused, never swapped for the owner's chat");
+gr.endRun(KEY);
+check(_chatFor({ sessionKey: "agent:main:main" }, creds) === MAIN, "the owner's own session still goes to the main chat");
+check(_chatFor({ sessionKey: "agent:main:main", to: G }, creds) === G, "the owner's session can name a group the agent is in");
+console.log(`\nAll ${ok} checks passed.`);
+process.exit(0);

@@ -98,6 +98,12 @@ check(await gr.gate({ toolName: "bluechatbox_react", params: { emoji: "👍", me
 nAsks = asks.length;
 check((await gr.gate({ toolName: "bluechatbox_react", params: { emoji: "👍", message_id: "m-owner-private" } }, { sessionKey: KEY }))?.block && asks.length === nAsks, "reacting to a message outside this group is blocked");
 check((await gr.gate({ toolName: "bluechatbox_search", params: { query: "passwords" } }, { sessionKey: KEY }))?.block && asks.length === nAsks, "the owner's own tools (search) are refused outright, no card");
+nAsks = asks.length;
+check(await gr.gate({ toolName: "message", params: { action: "send", message: "hi" } }, { sessionKey: KEY }) === undefined, "a message tool reply with no target stays in the group: no asking");
+check(await gr.gate({ toolName: "message", params: { action: "send", target: "bluechatbox:g-1" } }, { sessionKey: KEY }) === undefined, "naming this group exactly is fine too");
+check((await gr.gate({ toolName: "message", params: { action: "send", target: "xx-g-1-yy" } }, { sessionKey: KEY }))?.block, "a target that merely contains the group id is checked");
+check((await gr.gate({ toolName: "message", params: { action: "send", target: "g-1", threadId: "owner-main" } }, { sessionKey: KEY }))?.block, "a conflicting thread field is checked");
+check((await gr.gate({ toolName: "message", params: { action: "send", channel: "telegram" } }, { sessionKey: KEY }))?.block, "another channel is checked");
 check(gr.nonOwnerSession(KEY) && gr.groupChatOf(KEY) === GROUP, "the session is known as someone else's group turn");
 gr.endRun(KEY);
 check(!gr.nonOwnerTurnIn(GROUP), "and forgotten when it ends");
