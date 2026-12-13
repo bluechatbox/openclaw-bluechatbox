@@ -9,7 +9,16 @@ import { createRequire } from "node:module";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bcb-e2e-sim-"));
 process.env.OPENCLAW_STATE_DIR = dir;
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
-const { E2e } = await import(path.join(root, "dist/src/e2e.js"));
+const { E2e, net } = await import(path.join(root, "dist/src/e2e.js"));
+// Stand-in for OpenClaw's SSRF guard: serves the test's stored files, and records how it was called.
+const guardCalls = [];
+net.guard = { fetchWithSsrFGuard: async (p) => {
+  guardCalls.push(p);
+  const id = new URL(p.url).pathname.slice(1);
+  const b64 = srv.files.get(id);
+  const response = b64 === undefined ? new Response("no", { status: 404 }) : new Response(Buffer.from(b64, "base64"));
+  return { response, release: async () => {} };
+} };
 const { hooks } = await import(path.join(root, "dist/src/client.js"));
 const { Device } = createRequire(import.meta.url)(path.join(root, "dist/mls/bcb_mls.js"));
 
@@ -41,8 +50,8 @@ function api(tool, a) {
     case "resync_pending": return { chats: srv.resync ? [structuredClone(srv.resync)] : [] };
     case "resync_done": { const hit = !!srv.resync && (!a.since || srv.resync.since <= a.since); if (hit) srv.resync = null; return { cleared: hit }; }
     case "upload_file": { const id = `f${++srv.wid}`; srv.files.set(id, a.data_base64); return { file_id: id, size: Buffer.from(a.data_base64, "base64").length }; }
-    case "open_view_once": { if (srv.opened.has(a.message_id)) throw new Error("You already opened this photo."); srv.opened.add(a.message_id); const row = srv.rows.find(r => r.id === a.message_id); return { url: `data:application/octet-stream;base64,${srv.files.get(row.e2e_files[0])}` }; }
-    case "file_url": if (srv.viewOnce.has(a.file_id)) throw new Error("view-once"); if (srv.bigUrl) return { url: srv.bigUrl }; return { url: `data:application/octet-stream;base64,${srv.files.get(a.file_id)}` };
+    case "open_view_once": { if (srv.opened.has(a.message_id)) throw new Error("You already opened this photo."); srv.opened.add(a.message_id); const row = srv.rows.find(r => r.id === a.message_id); return { url: `https://store.test/${row.e2e_files[0]}` }; }
+    case "file_url": if (srv.viewOnce.has(a.file_id)) throw new Error("view-once"); if (srv.bigUrl) return { url: srv.bigUrl }; return { url: `https://store.test/${a.file_id}` };
   }
   if (tool === "send_message") {
     if (srv.on && !a.e2e) throw new Error("This chat is end-to-end encrypted…");
@@ -276,7 +285,7 @@ check(ownerRead(srv.rows.at(-1)).text === "reply after race", "the owner reads i
 {
   const huge = Buffer.alloc(3 * 1024 * 1024, 7);
   srv.files.set("fbig", huge.toString("base64"));
-  srv.bigUrl = `data:application/octet-stream;base64,${huge.toString("base64")}`;
+  srv.bigUrl = `https://store.test/fbig`;
   ownerSync();
   const bmsg = b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, text: "", reply_to: null, attachments: [{ id: "fbig", kind: "file", name: "big.bin", mime: "application/octet-stream", size: 100, key: b64(new Uint8Array(32)), nonce: b64(new Uint8Array(12)), sha256: "x" }] }))));
   srv.rows.push({ id: `m${++srv.seq}`, seq: srv.seq, chat_id: MAIN, user_id: OWNER, content: "🔒 Encrypted message", e2e: { v: 2, epoch: Number(web.epoch(g)), msg: bmsg }, e2e_files: ["fbig"] });
@@ -285,6 +294,55 @@ check(ownerRead(srv.rows.at(-1)).text === "reply after race", "the owner reads i
   let tooLarge = false; try { await e.fileFor(blink, 1024 * 1024); } catch (x) { tooLarge = !!x.tooLarge; }
   check(tooLarge, "a 3 MB encrypted file is refused under a 1 MB limit, even though it claimed 100 bytes");
   srv.bigUrl = undefined;
+}
+
+// 4h. Links go through OpenClaw's SSRF guard (ClawScan, 12 Dec).
+{
+  check(guardCalls.length > 0 && guardCalls.every(p => p.requireHttps === true), "every encrypted download went through the SSRF guard, https only");
+  check(guardCalls.filter(p => p.url.startsWith("https://store.test/f")).every(p => p.maxRedirects === 0), "storage links: no redirects");
+  srv.files.set("pub1", Buffer.from("hello from a link").toString("base64"));
+  const n = guardCalls.length, rows = srv.rows.length;
+  await client.call("send_file", { chat_id: MAIN, url: "https://store.test/pub1", filename: "hello.txt" });
+  check(guardCalls.length === n + 1 && guardCalls.at(-1).maxRedirects === 3 && srv.rows.length === rows + 1 && srv.rows.at(-1).e2e, "a file by link is fetched through the guard (3 checked redirects) and sent encrypted");
+  for (const [bad, what] of [["http://store.test/pub1", "plain http"], ["https://u:p@store.test/pub1", "a user name in the link"], ["https://store.test:8443/pub1", "a non-standard port"]]) {
+    let threw = false; try { await client.call("send_file", { chat_id: MAIN, url: bad }); } catch { threw = true; }
+    check(threw && guardCalls.length === n + 1, `refused before any request: ${what}`);
+  }
+  let threw = false; try { await client.call("send_file", { chat_id: MAIN, url: "https://store.test/missing" }); } catch { threw = true; }
+  check(threw && srv.rows.length === rows + 1, "a failed download sends nothing");
+}
+
+// 4i. Not ready yet (ClawScan, 12 Dec): the guard is in place from the start, so while encryption can't
+// start (here: another live process holds the state) nothing goes to an encrypted chat.
+{
+  const lockPath = path.join(dir, "bluechatbox", "e2e", "lock");
+  const oldLock = fs.readFileSync(lockPath, "utf8");
+  fs.writeFileSync(lockPath, String(process.ppid));
+  const ac = new AbortController();
+  const w = new E2e(client, creds); w.retryMs = 50; let readied = false; w.onReady = () => { readied = true; };
+  await w.start(ac.signal);
+  check(!w.active && hooks.call, "another process holds the state: not ready, but the guard is in");
+  const before = srv.rows.length;
+  let msg = ""; try { await client.call("send_message", { chat_id: MAIN, content: "secret before ready" }); } catch (x) { msg = String(x?.message); }
+  check(/isn't ready/.test(msg) && srv.rows.length === before && !srv.rows.some(r => r.content?.includes("secret before")), "encrypted chat, not ready: refused, nothing sent");
+  msg = ""; try { await client.call("edit_message", { message_id: srv.rows.at(-1).id, content: "secret edit" }); } catch (x) { msg = String(x?.message); }
+  check(/isn't ready/.test(msg) && srv.rows.at(-1).content === "🔒 Encrypted message", "same for an edit");
+  srv.stateFail = true; w.states.clear(); w.knownOn.clear();
+  msg = ""; try { await client.call("send_message", { chat_id: MAIN, content: "secret, server silent" }); } catch (x) { msg = String(x?.message); }
+  check(/isn't ready/.test(msg) && srv.rows.length === before, "not ready and the server can't say: the saved state (on) still refuses it");
+  msg = ""; try { await client.call("send_message", { chat_id: "never-seen-chat", content: "x" }); } catch (x) { msg = String(x?.message); }
+  check(/Couldn't check/.test(msg) && srv.rows.length === before, "not ready, server silent, chat never seen: refused");
+  srv.stateFail = false;
+  srv.on = false; w.states.clear();
+  await client.call("send_message", { chat_id: MAIN, content: "plain while off" });
+  check(srv.rows.at(-1).content === "plain while off", "a chat that's not encrypted still works while not ready");
+  srv.on = true; w.states.clear();
+  fs.writeFileSync(lockPath, oldLock);
+  for (let i = 0; i < 40 && !w.active; i++) await new Promise(r => setTimeout(r, 50));
+  check(w.active && readied, "becomes ready by itself once it can, and tells the channel (re-send)");
+  await client.call("send_message", { chat_id: MAIN, content: "encrypted once ready" });
+  check(srv.rows.at(-1).e2e && ownerRead(srv.rows.at(-1)).text === "encrypted once ready", "then sends encrypted");
+  ac.abort();
 }
 
 // 5. Restart: state restored from disk.

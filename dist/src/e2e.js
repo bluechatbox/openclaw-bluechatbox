@@ -85,11 +85,58 @@ async function readBounded(res, limit) {
   }
   return Buffer.concat(chunks, total);
 }
+const net = {};
+async function guardedGet(url, limit, opts) {
+  const u = new URL(url);
+  if (u.protocol !== "https:") throw new Error("Only https links can be fetched");
+  if (u.username || u.password) throw new Error("Links with a user name or password can't be fetched");
+  if (u.port && u.port !== "443") throw new Error("Only links on the standard https port can be fetched");
+  if (!net.guard) {
+    try {
+      net.guard = await import("openclaw/plugin-sdk/ssrf-runtime");
+    } catch {
+      throw new Error("This OpenClaw version can't fetch links safely; update OpenClaw, or send the file's data instead of a link");
+    }
+  }
+  const { response, release } = await net.guard.fetchWithSsrFGuard({
+    url: u.toString(),
+    requireHttps: true,
+    maxRedirects: opts.redirects,
+    timeoutMs: 6e4,
+    signal: opts.signal,
+    auditContext: "bluechatbox-e2e-file"
+  });
+  try {
+    if (!response.ok) {
+      try {
+        await response.body?.cancel();
+      } catch {
+      }
+      throw new Error(opts.failed(response.status));
+    }
+    const bytes = await readBounded(response, limit);
+    return { bytes, mime: response.headers.get("content-type")?.split(";")[0].trim() ?? "" };
+  } finally {
+    try {
+      await release();
+    } catch {
+    }
+  }
+}
+const SENDS = /* @__PURE__ */ new Set(["send_message", "create_poll", "send_file", "edit_message", "new_chat", "set_chat_title", "report_scheduled_jobs"]);
 function writeSecret(p, data) {
   fs.mkdirSync(path.dirname(p), { recursive: true, mode: 448 });
   const tmp = `${p}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, data, { mode: 384 });
   fs.renameSync(tmp, p);
+}
+function savedOn(chat) {
+  try {
+    const v = JSON.parse(fs.readFileSync(path.join(stateDir(), "state.json"), "utf8"))?.on?.[chat];
+    return typeof v === "boolean" ? v : void 0;
+  } catch {
+    return void 0;
+  }
 }
 function takeLock() {
   const p = path.join(stateDir(), "lock");
@@ -163,28 +210,54 @@ class E2e {
   /** Call once when the channel starts. Turns encryption handling on if the owner's account has
    *  the feature; registers this install as a device so the owner can switch encryption on. */
   async start(signal) {
+    hooks.call = (client, tool, args, sig) => this.call(client, tool, args, sig);
+    hooks.e2eFile = (url, max, sig) => this.fileFor(url, max, sig);
     if (!this.creds.ownerChatId) return;
+    if (await this.tryStart(signal) === "ready") return;
+    (async () => {
+      while (!signal?.aborted && !this.active) {
+        await new Promise((r) => setTimeout(r, this.retryMs));
+        if (signal?.aborted) break;
+        if (await this.tryStart(signal) === "ready") {
+          try {
+            this.onReady?.();
+          } catch {
+          }
+        }
+      }
+    })();
+  }
+  retryMs = 6e4;
+  onReady;
+  async tryStart(signal) {
     let s;
     try {
       s = await this.state(this.creds.ownerChatId, true);
     } catch (e) {
       this.log.warn?.(`bluechatbox e2e: ${e?.message ?? e}`);
-      return;
+      return "later";
     }
-    if (!s.available) return;
+    if (!s.available) return "later";
     if (!takeLock()) {
-      this.log.warn?.("bluechatbox e2e: another OpenClaw process holds the encryption state; this one won't encrypt");
-      return;
+      this.log.warn?.("bluechatbox e2e: another OpenClaw process holds the encryption state; encrypted chats can't be sent to from this one");
+      return "later";
     }
-    await this.run(async () => {
-      await this.load();
-      await this.register();
-      if (s.on && s.group_chat_id) await this.sync(s.group_chat_id, true, true);
-    });
+    try {
+      await this.run(async () => {
+        await this.load();
+        await this.register();
+        if (s.on && s.group_chat_id) await this.sync(s.group_chat_id, true, true);
+      });
+    } catch (e) {
+      this.log.warn?.(`bluechatbox e2e: setup failed, trying again soon: ${e?.message ?? e}`);
+      return "later";
+    }
     this.active = true;
-    hooks.call = (client, tool, args, sig) => this.call(client, tool, args, sig);
-    hooks.e2eFile = (url, max, sig) => this.fileFor(url, max, sig);
     this.log.info?.(`bluechatbox: end-to-end encryption ready (${s.on ? "on" : "off"} for your chat)`);
+    this.tick(signal);
+    return "ready";
+  }
+  tick(signal) {
     (async () => {
       let ticks = 0;
       while (!signal?.aborted) {
@@ -664,9 +737,7 @@ ${token}` : token;
     const { chat, a, mid } = hit;
     if ((a.size ?? 0) > maxBytes) throw Object.assign(new Error("too large"), { tooLarge: true });
     const r = a.view_once && mid ? await this.e2e("open_view_once", { message_id: mid }) : await this.e2e("file_url", { chat_id: chat, file_id: a.id });
-    const res = await fetch(String(r?.url ?? r), { signal: AbortSignal.any([AbortSignal.timeout(6e4), ...signal ? [signal] : []]), redirect: "error" });
-    if (!res.ok) throw new Error(`download ${res.status}`);
-    const enc2 = await readBounded(res, maxBytes + 16);
+    const { bytes: enc2 } = await guardedGet(String(r?.url ?? r), maxBytes + 16, { signal, redirects: 0, failed: (st) => `download ${st}` });
     if (crypto.createHash("sha256").update(enc2).digest("base64") !== a.sha256.replace(/\s+/g, "")) throw new Error("checksum mismatch");
     const d = crypto.createDecipheriv("aes-256-gcm", Buffer.from(a.key, "base64"), Buffer.from(a.nonce, "base64"));
     d.setAuthTag(enc2.subarray(enc2.length - 16));
@@ -681,10 +752,9 @@ ${token}` : token;
     } else {
       const u = new URL(String(args.url));
       if (u.protocol !== "https:") throw new Error("Only https links can be sent");
-      const res = await fetch(u, { signal: AbortSignal.any([AbortSignal.timeout(6e4), ...signal ? [signal] : []]) });
-      if (!res.ok) throw new Error(`Couldn't download the file (${res.status})`);
-      bytes = await readBounded(res, MAX_FILE - 16);
-      if (!mime) mime = res.headers.get("content-type")?.split(";")[0].trim() ?? "";
+      const got = await guardedGet(u.toString(), MAX_FILE - 16, { signal, redirects: 3, failed: (st) => `Couldn't download the file (${st})` });
+      bytes = got.bytes;
+      if (!mime) mime = got.mime;
       if (!name) name = decodeURIComponent(u.pathname.split("/").pop() ?? "") || "file";
     }
     if (!bytes.length) throw new Error("The file is empty");
@@ -843,8 +913,23 @@ ${token}` : token;
     return /end-to-end encrypted/i.test(String(e?.message ?? e));
   }
   /** Every MCP tool call goes through here while encryption handling is active. */
+  /** Before encryption is ready: anything sent to a chat that's encrypted (by the server's answer, or by
+   *  the last answer saved here when the server can't say) is refused instead of going out plain. */
+  async notReady(c, tool, args, signal) {
+    if (!SENDS.has(tool) || !this.creds.ownerChatId) return c.callRaw(tool, args, signal);
+    const chat = String(args?.chat_id ?? this.creds.ownerChatId);
+    let on;
+    try {
+      on = !!(await this.state(chat)).on;
+    } catch (e) {
+      on = this.knownOn.get(chat) ?? this.st?.on?.[chat] ?? savedOn(chat);
+      if (on === void 0) throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
+    }
+    if (on) throw new Error("This chat is end-to-end encrypted, but encryption isn't ready on this computer yet, so nothing was sent. Try again in a minute.");
+    return c.callRaw(tool, args, signal);
+  }
   async call(c, tool, args, signal) {
-    if (!this.active) return c.callRaw(tool, args, signal);
+    if (!this.active) return this.notReady(c, tool, args, signal);
     if (tool === "send_message" && args?.chat_id && !args.e2e) {
       if (await this.onForSend(args.chat_id)) return this.sendEncrypted(c, args, signal);
       try {
@@ -906,5 +991,6 @@ ${token}` : token;
   }
 }
 export {
-  E2e
+  E2e,
+  net
 };

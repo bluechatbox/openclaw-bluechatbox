@@ -13,7 +13,7 @@ import { bluechatboxActions } from "./actions.js";
 import * as sc from "./sidechats.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.7.2";
+const PLUGIN_VERSION = "0.7.3";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -492,6 +492,9 @@ const bluechatboxPlugin = {
         e2e.onDevicesAdded = () => {
           sc.side.jobsForce = true;
           void resendTitles();
+        };
+        e2e.onReady = () => {
+          void resync();
         };
         await e2e.start(signal);
         void resync();
