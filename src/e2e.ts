@@ -705,13 +705,16 @@ export class E2e {
     return e;
   }
 
+  /** Encrypted side-chat titles and descriptions in a result (title_e2e / description_e2e) are opened in
+   *  place: the plain text goes into title / description. */
   private async decryptTitles(r: any) {
-    const items: any[] = [];
+    const items: { o: any; field: "title" | "description"; blob: any }[] = [];
     const walk = (x: any) => {
       if (Array.isArray(x)) { for (const y of x) walk(y); return; }
       if (!x || typeof x !== "object") return;
-      if (typeof x.title_e2e?.msg === "string") items.push(x);
-      for (const k of Object.keys(x)) if (k !== "title_e2e") walk(x[k]);
+      if (typeof x.title_e2e?.msg === "string") items.push({ o: x, field: "title", blob: x.title_e2e });
+      if (typeof x.description_e2e?.msg === "string") items.push({ o: x, field: "description", blob: x.description_e2e });
+      for (const k of Object.keys(x)) if (k !== "title_e2e" && k !== "description_e2e") walk(x[k]);
     };
     walk(r);
     if (!items.length || !this.creds.ownerChatId) return;
@@ -720,27 +723,30 @@ export class E2e {
     await this.run(async () => {
       await this.load();
       let synced = false;
-      for (const o of items) {
-        const key = `t:${crypto.createHash("sha256").update(o.title_e2e.msg).digest("base64url")}`;
+      for (const it of items) {
+        const key = `${it.field === "title" ? "t" : "d"}:${crypto.createHash("sha256").update(it.blob.msg).digest("base64url")}`;
         let p = this.plain.get(key);
         if (!p && main) {
           try {
             if (!synced) { synced = true; await this.sync(main, false); }
             const g = gid(main);
-            if (Number(o.title_e2e.epoch) > Number(this.device.epoch(g))) await this.sync(main, false, true);
-            const got = this.device.process(g, unb64(o.title_e2e.msg));
+            if (Number(it.blob.epoch) > Number(this.device.epoch(g))) await this.sync(main, false, true);
+            const got = this.device.process(g, unb64(it.blob.msg));
             const body = JSON.parse(dec.decode(got.plaintext));
             if (got.kind !== "app" || body.chat_id !== main) throw new Error("not this pair's");
-            p = { chat_id: main, text: String(body.title ?? ""), at: Date.now() };
+            p = { chat_id: main, text: String(body[it.field] ?? ""), at: Date.now() };
           } catch {
             p = { chat_id: main, text: null, failed: "unreadable", at: Date.now() };
           }
           this.keep(key, p);
         }
-        if (p && p.text !== null && !o.title) o.title = p.text;
+        if (p && p.text !== null && !it.o[it.field]) it.o[it.field] = p.text;
       }
     });
   }
+
+  /** Opens encrypted fields (title_e2e / description_e2e) of one object, e.g. a chat event's data. */
+  async openFields(o: any): Promise<void> { try { await this.decryptTitles(o); } catch {} }
 
   /** For anything we're about to send: whether the chat is encrypted. A fresh answer if the server gives
    *  one, else the last one we had confirmed; with neither, nothing is sent (never plain on a guess). */

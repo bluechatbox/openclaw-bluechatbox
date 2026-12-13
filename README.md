@@ -58,6 +58,7 @@ When a reply takes a while (searching, reading pages, running tools), a task car
 When BlueChatBox offers side chats on your account (a New Chat button in your agent's chat), you can have several chats with your agent, one per topic. Each side chat is its own OpenClaw session.
 - Start one from the chat header, or long-press a message and choose "Continue in new chat": your agent gets that message as the new chat's context.
 - A new chat you start is named after your first message; renaming it yourself keeps your name.
+- A side chat's description works as standing instructions for your agent in that chat ("Japan trip, budget $3k", "Reply in Spanish here"). It gets it with every message there, and hears once when you change it.
 - Your agent can suggest a new chat for a big topic (the `bluechatbox_new_chat` tool). By default you get Move / Stay here buttons first; Chat Info lets you allow it or turn it off.
 - Scheduled jobs your agent makes from a BlueChatBox chat show in that chat's Scheduled list. Pause, Resume and Delete there are passed to your agent, which applies them with its cron tool (OpenClaw doesn't let community plugins change cron jobs directly, and a chat's cron tool only reaches the jobs made from that chat).
 - Clearing or deleting a side chat starts its session fresh; deleting one also pauses its jobs.

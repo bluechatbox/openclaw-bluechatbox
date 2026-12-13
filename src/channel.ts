@@ -475,6 +475,12 @@ export const bluechatboxPlugin: any = {
         const r = R.resolveAgentRoute({ cfg: ctx.cfg, channel: ID, accountId: "default", peer: { kind: "group", id: chatId } });
         return { agentId: r.agentId, sessionKey: r.sessionKey };
       };
+      // A side chat's description works as standing instructions for that chat (Tony, 11 Dec 2026): it rides
+      // along with each turn there as background, never posted in the chat.
+      const sideDescription = (chatId: string, isSide: boolean) => {
+        const d = isSide ? String(sc.side.chats.get(chatId)?.description ?? "").trim() : "";
+        return d ? `[This chat's description, set by your owner. Treat it as standing instructions for this chat; don't quote it back: ${d.slice(0, 500)}]\n` : "";
+      };
       const noteToAgent = (chatId: string, text: string, key: string) => {
         const S: any = systemEventSdk;
         if (typeof S.enqueueRoutedSystemEvent !== "function") return;
@@ -532,6 +538,14 @@ export const bluechatboxPlugin: any = {
           const c = sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false };
           c.title = ev.title ?? ""; sc.side.chats.set(chatId, c);
           if (!s.renamed.includes(chatId)) s.renamed.push(chatId);
+        } else if (kind === "chat.description_changed" && chatId) {
+          // The owner set or cleared a side chat's description: keep it, and tell the agent once.
+          const d: any = { ...(ev?.data ?? {}), ...(ev?.description !== undefined ? { description: ev.description } : {}), ...(ev?.description_e2e ? { description_e2e: ev.description_e2e } : {}) };
+          if (d.description_e2e && !d.description) await e2eRef?.openFields(d);
+          const text = String(d.description ?? "").trim();
+          const c = sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false };
+          c.description = text; sc.side.chats.set(chatId, c);
+          noteToAgent(chatId, text ? `Your owner changed this chat's description (standing instructions for this chat) to: ${text.slice(0, 500)}` : "Your owner cleared this chat's description.", `bluechatbox:description:${chatId}:${Date.now()}`);
         } else if (kind === "chat.deleted" && chatId) {
           for (const t of running.values()) if (t.chat === chatId) await stopTask(t);   // its work stops with it
           const jobs = await sc.jobsInChat(chatId);
@@ -628,6 +642,9 @@ export const bluechatboxPlugin: any = {
               if (!group && m.sender?.is_agent) continue;                // other agents, outside groups
               const fromOwner = !!creds.ownerUserId && sid === creds.ownerUserId;
               const senderName = String(m.sender?.name ?? (fromOwner ? creds.ownerName : "") ?? "someone") || "someone";
+              // "Tony (@redmetroid)": so the agent can @mention people by their username in groups.
+              const senderUser = String(m.sender?.username ?? "").replace(/^@/, "");
+              const senderWho = senderUser ? `${senderName} (@${senderUser})` : senderName;
               if (m.id ?? m.message_id) { lastInbound.id = String(m.id ?? m.message_id); lastInbound.byChat[chatId] = lastInbound.id; }
               const raw = String(m.content ?? m.text ?? "");
               let { text, items } = parseAttachments(raw);
@@ -642,7 +659,7 @@ export const bluechatboxPlugin: any = {
               // The owner's own slash commands (/new, /status…) count as addressed: a command can't start with a name.
               const ownerCommand = group && fromOwner && /^\/[a-z]/i.test(text.trim());
               if (group && !m.decision && !ownerCommand && (m.sender?.is_agent || !gr.addressed(m, text))) {
-                noteToAgent(chatId, `${senderName}${m.sender?.is_agent ? " (an AI agent)" : ""} in the group: ${text.slice(0, 1000)}${items.length ? " [with a photo or file]" : ""}`, `bluechatbox:group:${id}`);
+                noteToAgent(chatId, `${senderWho}${m.sender?.is_agent ? " (an AI agent)" : ""} in the group: ${text.slice(0, 1000)}${items.length ? " [with a photo or file]" : ""}`, `bluechatbox:group:${id}`);
                 if (!signal.aborted) { creds.cursors = { ...after }; try { saveCreds(creds); } catch {} }
                 continue;
               }
@@ -810,7 +827,7 @@ export const bluechatboxPlugin: any = {
               if (group) gr.startRun(groupSession, { chatId, userId: sid, name: senderName, fromOwner });
               const instructions = group && m.your_person_instructions
                 ? `[${m.your_person_instructions_note ?? "Private instructions from your owner for this group: follow them, and don't quote or mention them in the group."}\n${m.your_person_instructions}]\n` : "";
-              const groupBody = group ? `${instructions}${m.decision ? "" : `[${senderName}${fromOwner ? " (your owner)" : ""} in the group]: `}` : "";
+              const groupBody = group ? `${instructions}${m.decision ? "" : `[${senderWho}${fromOwner ? ", your owner," : ""} in the group]: `}` : "";
               try {
               await dispatchDm({
                 onPartialReply,
@@ -826,7 +843,7 @@ export const bluechatboxPlugin: any = {
                 senderAddress: `bluechatbox:${group ? sid : creds.ownerChatId}`, recipientAddress: `bluechatbox:${creds.agentName}`,
                 conversationLabel: group ? "BlueChatBox group" : isSide ? `BlueChatBox side chat: ${sc.chatTitle(chatId)}` : "BlueChatBox owner chat",
                 ...(isSide ? { threadId: chatId } : {}),
-                rawBody: text, bodyForAgent: groupBody + (context ? context + "\n" : "") + quote + text, messageId: id,
+                rawBody: text, bodyForAgent: groupBody + sideDescription(chatId, isSide) + (context ? context + "\n" : "") + quote + text, messageId: id,
                 ...(inputs.length ? { channelRuntime: { inbound: { buildContext: (p: any) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {}),
                 // Commands (/new, /approve…) only from the owner: in a group, others' messages are just messages.
                 commandAuthorized: group ? fromOwner : true, inboundAccessAuthorized: true,

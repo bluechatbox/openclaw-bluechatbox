@@ -222,6 +222,14 @@ r = await client.call("list_owner_chats", {});
 check(r.chats.find(c => c.chat_id === side.chat_id).title === "Renamed by owner", "owner's encrypted rename reads as the title");
 r = await client.call("list_owner_chats", {});
 check(r.chats.find(c => c.chat_id === side.chat_id).title === "Renamed by owner", "read again from the saved copy");
+// The owner's encrypted side-chat description (13 Dec): opened like titles, in the list and in a chat event.
+const descBlob = { epoch: Number(web.epoch(g)), msg: b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, description: "Japan trip, budget $3k, reply in English" })))) };
+Object.assign(side, { description: "", description_e2e: descBlob });
+r = await client.call("list_owner_chats", {});
+check(r.chats.find(c => c.chat_id === side.chat_id).description === "Japan trip, budget $3k, reply in English", "owner's encrypted side-chat description reads as the description");
+const evData = { description: "", description_e2e: { epoch: Number(web.epoch(g)), msg: b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, description: "Now: reply in Spanish" })))) } };
+await e.openFields(evData);
+check(evData.description === "Now: reply in Spanish", "an encrypted description in a chat event opens too");
 let changed = null; e.onChange = (on) => { changed = on; };
 srv.on = false; await e.state(MAIN, true);
 check(changed === false, "switching off is noticed (jobs get re-reported)");
