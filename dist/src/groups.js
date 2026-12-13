@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -28,10 +29,11 @@ const state = {
   runs: /* @__PURE__ */ new Map(),
   pending: /* @__PURE__ */ new Map(),
   // ask_owner request id → what it was for
-  // "Allow once" from the owner: the agent's next try of that tool for that person goes through without
-  // asking again (the server keeps no rule for a one-time yes, so asking again would make a new request).
+  // "Allow once" from the owner: the agent's next try of that exact call (same tool, same arguments) for
+  // that person goes through without asking again (the server keeps no rule for a one-time yes, so asking
+  // again would make a new request). Any change to the arguments needs a new OK.
   allowOnce: /* @__PURE__ */ new Map(),
-  // chat|requester|tool → expiry
+  // chat|requester|tool|args digest → expiry
   decisions: [],
   // owner's answers waiting to reach the agent
   me: { userId: "", username: "", name: "" },
@@ -82,6 +84,24 @@ function hints(toolName, toolKind) {
   if (has("message", "send", "email", "post", "browser", "click", "type", "cron", "schedule")) return { read_only: false, destructive: false, open_world: true };
   return { read_only: false, destructive: false, open_world: false };
 }
+function canon(v) {
+  if (Array.isArray(v)) return v.map(canon);
+  if (v && typeof v === "object") return Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])]));
+  return v;
+}
+function argsDigest(params) {
+  return crypto.createHash("sha256").update(JSON.stringify(canon(params ?? {}))).digest("hex");
+}
+function nonOwnerTurnIn(chatId) {
+  for (const r of state.runs.values()) if (r.chatId === chatId && !r.fromOwner) return true;
+  return false;
+}
+function anyNonOwnerTurn() {
+  for (const r of state.runs.values()) if (!r.fromOwner) return true;
+  return false;
+}
+const MEDIA_KEYS = ["media", "mediaUrl", "mediaUrls", "mediaPath", "filePath", "path", "file", "files", "buffer", "attachment", "attachments", "url"];
+const hasMedia = (p) => !!p && typeof p === "object" && MEDIA_KEYS.some((k) => p[k] !== void 0 && p[k] !== null && p[k] !== "");
 function summarize(toolName, params) {
   const p = params && typeof params === "object" ? params : {};
   const pick = ["query", "url", "command", "cmd", "path", "file_path", "filePath", "file", "text", "message", "prompt", "pattern"].map((k) => p[k]).find((v) => typeof v === "string" && v.trim());
@@ -96,11 +116,12 @@ async function gate(event, ctx) {
   const tool = String(event?.toolName ?? "");
   if (!tool) return { block: true, blockReason: "Only your owner can make you use tools in this group." };
   if (NOT_AN_ACTION.has(tool)) return void 0;
-  if (CHAT_ONLY.has(tool) && (tool !== "message" || isReplyHere(event?.params, run.chatId))) return void 0;
+  if (CHAT_ONLY.has(tool) && (tool !== "message" || isReplyHere(event?.params, run.chatId) && !hasMedia(event?.params))) return void 0;
   const c = state.client;
   if (!c) return { block: true, blockReason: "Only your owner can make you use tools in this group right now." };
   const summary = summarize(tool, event?.params);
-  const onceKey = `${run.chatId}|${run.userId}|${tool}`;
+  const args = argsDigest(event?.params);
+  const onceKey = `${run.chatId}|${run.userId}|${tool}|${args}`;
   const once = state.allowOnce.get(onceKey);
   if (once) {
     state.allowOnce.delete(onceKey);
@@ -116,9 +137,9 @@ async function gate(event, ctx) {
   const decision = String(r?.decision ?? "");
   if (decision === "allowed") return void 0;
   if (decision === "pending" && r?.request_id) {
-    state.pending.set(String(r.request_id), { chatId: run.chatId, requester: run, tool, summary, at: Date.now() });
+    state.pending.set(String(r.request_id), { chatId: run.chatId, requester: run, tool, summary, args, at: Date.now() });
     savePending();
-    return { block: true, blockReason: `Your owner has to OK this first: you've asked them (they got a request for "${summary}"). Tell ${run.name} you've asked your owner and will do it once they agree. Don't try this tool again until you're told their answer.` };
+    return { block: true, blockReason: `Your owner has to OK this first: you've asked them (they got a request for "${summary}"). Tell ${run.name} you've asked your owner and will do it once they agree. Don't try this tool again until you're told their answer, and then make exactly the same call: any change needs a new OK.` };
   }
   return { block: true, blockReason: `Your owner doesn't allow ${tool} for ${run.name}${r?.reason ? ` (${r.reason})` : ""}. Tell ${run.name} politely that you can't do that for them.` };
 }
@@ -137,9 +158,9 @@ function onEvent(ev) {
   if (!p) return true;
   state.pending.delete(id);
   savePending();
-  if (kind === "action.decided" && ev?.decision === "allowed") state.allowOnce.set(`${p.chatId}|${p.requester.userId}|${p.tool}`, Date.now() + 15 * 6e4);
+  if (kind === "action.decided" && ev?.decision === "allowed" && p.args) state.allowOnce.set(`${p.chatId}|${p.requester.userId}|${p.tool}|${p.args}`, Date.now() + 15 * 6e4);
   const who = p.requester.name || "them";
-  const content = kind === "action.expired" ? `[Your owner didn't get to your request about ${p.tool} ("${p.summary}") for ${who} in time, so it ran out. Tell ${who} your owner didn't get to it, so you couldn't do it.]` : ev?.decision === "allowed" ? `[Your owner allowed ${p.tool} ("${p.summary}") for ${who}. Go ahead with what ${who} asked now.]` : `[Your owner didn't allow ${p.tool} ("${p.summary}") for ${who}. Tell ${who} politely you can't do that for them.]`;
+  const content = kind === "action.expired" ? `[Your owner didn't get to your request about ${p.tool} ("${p.summary}") for ${who} in time, so it ran out. Tell ${who} your owner didn't get to it, so you couldn't do it.]` : ev?.decision === "allowed" ? `[Your owner allowed ${p.tool} ("${p.summary}") for ${who}. Go ahead now with exactly the call you asked about; anything different needs a new OK.]` : `[Your owner didn't allow ${p.tool} ("${p.summary}") for ${who}. Tell ${who} politely you can't do that for them.]`;
   state.decisions.push({ chat_id: p.chatId, id: `decision-${id}`, content, requester: p.requester });
   return true;
 }
@@ -153,10 +174,13 @@ const _state = state;
 export {
   _state,
   addressed,
+  anyNonOwnerTurn,
+  argsDigest,
   endRun,
   gate,
   isGroup,
   isLimitError,
+  nonOwnerTurnIn,
   noteSent,
   onEvent,
   setup,

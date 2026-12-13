@@ -71,6 +71,8 @@ function api(tool, a) {
   if (tool === "create_poll") { if (srv.on) throw new Error("This chat is end-to-end encrypted…"); return { message: { id: "plainpoll" } }; }
   if (tool === "list_owner_chats") return { chats: [...srv.chats.values()].map(c => structuredClone(c)) };
   if (tool === "edit_message") { const r = srv.rows.find(x => x.id === a.message_id); r.e2e = { v: 2, ...a.e2e }; return { ok: true }; }
+  if (tool === "search_messages") { (srv.searched ??= []).push(a.query); return { results: [] }; }
+  if (tool === "read_messages") { const l = srv.rows.filter(r => r.chat_id === a.chat_id && (!a.before_seq || r.seq < a.before_seq)); return { messages: l.slice(-(a.limit ?? 50)).map(r => structuredClone(r)) }; }
   if (tool === "wait_for_messages") return { messages: srv.rows.filter(r => r.seq > (a.after ?? 0)).map(r => structuredClone(r)) };
   throw new Error("unexpected tool " + tool);
 }
@@ -230,6 +232,16 @@ check(r.chats.find(c => c.chat_id === side.chat_id).description === "Japan trip,
 const evData = { description: "", description_e2e: { epoch: Number(web.epoch(g)), msg: b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, description: "Now: reply in Spanish" })))) } };
 await e.openFields(evData);
 check(evData.description === "Now: reply in Spanish", "an encrypted description in a chat event opens too");
+// Searching an encrypted chat happens on this computer: the words never reach the server.
+ownerSend(MAIN, "the kiwi lemon smoothie recipe");
+ownerSend(MAIN, "just kiwi");
+r = await client.call("search_messages", { chat_id: MAIN, query: "Lemon KIWI", limit: 10 });
+check(r.searched_on_this_computer && r.results.length === 1 && r.results[0].content === "the kiwi lemon smoothie recipe", "encrypted search finds the decrypted message, every word matched");
+check(!(srv.searched ?? []).length, "and no search words went to the server");
+srv.on = false; await e.state(MAIN, true);
+await client.call("search_messages", { chat_id: MAIN, query: "plain words" });
+check((srv.searched ?? []).includes("plain words"), "a plain chat is still searched by the server");
+srv.on = true; await e.state(MAIN, true);
 let changed = null; e.onChange = (on) => { changed = on; };
 srv.on = false; await e.state(MAIN, true);
 check(changed === false, "switching off is noticed (jobs get re-reported)");

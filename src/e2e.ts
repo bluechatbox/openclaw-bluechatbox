@@ -820,13 +820,39 @@ export class E2e {
     return r;
   }
 
+  /** Search an encrypted chat on this computer: read it back page by page (up to 1,000 messages), decrypt,
+   *  and match every word of the query. Newest first, the same shape as the server's search. */
+  private async searchLocal(c: BcbClient, chat: string, args: any, signal?: AbortSignal) {
+    const words = String(args?.query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+    const limit = Math.min(Math.max(Number(args?.limit) || 10, 1), 50);
+    const results: any[] = [];
+    if (!words.length) return { results, searched_on_this_computer: true };
+    let before: number | undefined;
+    for (let page = 0; page < 10 && results.length < limit; page++) {
+      const r: any = await c.callRaw("read_messages", { chat_id: chat, limit: 100, ...(before ? { before_seq: before } : {}) }, signal);
+      const msgs: any[] = r?.messages ?? [];
+      if (!msgs.length) break;
+      await this.decryptResult(r, chat);
+      const seqs = msgs.map(m => Number(m.seq)).filter(Number.isFinite);
+      for (const m of [...msgs].sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0))) {
+        if (m.deleted || m.deleted_at) continue;
+        const text = String(m.content ?? "").toLowerCase();
+        if (words.every(w => text.includes(w))) results.push(m);
+        if (results.length >= limit) break;
+      }
+      if (!seqs.length || msgs.length < 100) break;
+      before = Math.min(...seqs);
+    }
+    return { results, searched_on_this_computer: true };
+  }
+
   private static refused(e: any) { return /end-to-end encrypted/i.test(String(e?.message ?? e)); }
 
   /** Every MCP tool call goes through here while encryption handling is active. */
   /** Before encryption is ready: anything sent to a chat that's encrypted (by the server's answer, or by
    *  the last answer saved here when the server can't say) is refused instead of going out plain. */
   private async notReady(c: BcbClient, tool: string, args: any, signal?: AbortSignal): Promise<any> {
-    if (!SENDS.has(tool) || !this.creds.ownerChatId) return c.callRaw(tool, args, signal);
+    if (!(SENDS.has(tool) || tool === "search_messages") || !this.creds.ownerChatId) return c.callRaw(tool, args, signal);
     const chat = String(args?.chat_id ?? this.creds.ownerChatId);   // edits, new side chats and jobs follow the owner's switch
     let on: boolean;
     try { on = !!(await this.state(chat, true)).on; }
@@ -887,6 +913,12 @@ export class E2e {
       return this.titled(c, tool, args, async () => c.callRaw(tool, { ...rest, title_e2e: await this.encTitle({ title: String(title ?? "") }) }, signal), signal);
     }
     if (tool === "report_scheduled_jobs") return this.titled(c, tool, args, () => this.jobsEncrypted(c, args, signal), signal);
+    // Searching an encrypted chat happens here, over the decrypted messages: the words never go to the server.
+    if (tool === "search_messages") {
+      const chat = String(args?.chat_id ?? this.creds.ownerChatId ?? "");
+      if (chat && await this.onForSend(chat)) return this.searchLocal(c, chat, args, signal);
+      return c.callRaw(tool, args, signal);
+    }
     if (tool === "read_messages" || tool === "wait_for_messages" || tool === "list_owner_chats") {
       const r = await c.callRaw(tool, args, signal);
       try { await this.decryptResult(r, args?.chat_id); await this.decryptTitles(r); }

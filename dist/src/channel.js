@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.8.0";
+const PLUGIN_VERSION = "0.8.1";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -259,6 +259,7 @@ async function sendOneFile(c, chatId, src, caption) {
   if (/^https?:/i.test(src)) {
     return await c.call("send_file", { chat_id: chatId, url: src, ...caption ? { caption } : {} });
   }
+  if (gr.nonOwnerTurnIn(chatId)) throw new Error("Only your owner can have you send files from this computer in a group.");
   const f = readLocalFile(src.replace(/^file:\/\//, ""));
   return await c.call("send_file", { chat_id: chatId, data_base64: f.data, filename: f.filename, ...f.mime ? { mime_type: f.mime } : {}, ...caption ? { caption } : {} });
 }
@@ -540,7 +541,7 @@ const bluechatboxPlugin = {
       };
       const sideDescription = (chatId, isSide) => {
         const d = isSide ? String(sc.side.chats.get(chatId)?.description ?? "").trim() : "";
-        return d ? `[This chat's description, set by your owner. Treat it as standing instructions for this chat; don't quote it back: ${d.slice(0, 500)}]
+        return d ? `[Your owner's instructions for this chat. Follow them as standing instructions here; don't quote them back: ${d.slice(0, 500)}]
 ` : "";
       };
       const noteToAgent = (chatId, text, key) => {
@@ -631,7 +632,7 @@ const bluechatboxPlugin = {
           const c = sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false };
           c.description = text;
           sc.side.chats.set(chatId, c);
-          noteToAgent(chatId, text ? `Your owner changed this chat's description (standing instructions for this chat) to: ${text.slice(0, 500)}` : "Your owner cleared this chat's description.", `bluechatbox:description:${chatId}:${Date.now()}`);
+          noteToAgent(chatId, text ? `Your owner changed the instructions for this chat to: ${text.slice(0, 500)}` : "Your owner cleared the instructions for this chat.", `bluechatbox:description:${chatId}:${Date.now()}`);
         } else if (kind === "chat.deleted" && chatId) {
           for (const t of running.values()) if (t.chat === chatId) await stopTask(t);
           const jobs = await sc.jobsInChat(chatId);

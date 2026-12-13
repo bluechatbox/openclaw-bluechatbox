@@ -102,7 +102,7 @@ export function registerBluechatboxTools(api: any) {
       const creds = loadCreds();
       const r: any = await client().call("search_messages", { query: String(p.query).slice(0, 200), chat_id: currentChat(t) || creds?.ownerChatId, limit: Math.min(Math.max(Number(p.limit) || 10, 1), 50) });
       const items = (r?.results ?? r?.messages ?? []).map((m: any) => ({
-        id: m.message_id ?? m.id, time: m.created_at, author: m.author,
+        id: m.message_id ?? m.id, time: m.created_at, author: m.author ?? m.author_name ?? m.sender?.name,
         from_you: m.is_ai !== undefined ? !!m.is_ai : m.author === creds?.agentName,
         text: String(m.content ?? "").slice(0, 500),
       }));

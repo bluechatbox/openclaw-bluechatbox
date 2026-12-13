@@ -101,7 +101,7 @@ function registerBluechatboxTools(api) {
       const items = (r?.results ?? r?.messages ?? []).map((m) => ({
         id: m.message_id ?? m.id,
         time: m.created_at,
-        author: m.author,
+        author: m.author ?? m.author_name ?? m.sender?.name,
         from_you: m.is_ai !== void 0 ? !!m.is_ai : m.author === creds?.agentName,
         text: String(m.content ?? "").slice(0, 500)
       }));

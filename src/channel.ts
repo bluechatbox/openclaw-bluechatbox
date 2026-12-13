@@ -15,7 +15,7 @@ import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.8.0";
+const PLUGIN_VERSION = "0.8.1";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -232,6 +232,8 @@ async function sendOneFile(c: BcbClient, chatId: string, src: string, caption?: 
   if (/^https?:/i.test(src)) {
     return await c.call("send_file", { chat_id: chatId, url: src, ...(caption ? { caption } : {}) });
   }
+  // Files from this computer only on the owner's word: never in a group turn someone else started.
+  if (gr.nonOwnerTurnIn(chatId)) throw new Error("Only your owner can have you send files from this computer in a group.");
   const f = readLocalFile(src.replace(/^file:\/\//, ""));
   return await c.call("send_file", { chat_id: chatId, data_base64: f.data, filename: f.filename, ...(f.mime ? { mime_type: f.mime } : {}), ...(caption ? { caption } : {}) });
 }

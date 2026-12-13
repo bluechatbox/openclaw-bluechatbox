@@ -9,6 +9,7 @@
 //   that group and carries on (a retried call then finds the request already allowed).
 // - This file keeps who started each group run, does the tool check (registered as OpenClaw's
 //   before_tool_call hook) and turns the owner's answers into notes for the agent.
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,7 +36,7 @@ function savePending() {
 }
 
 export type Requester = { chatId: string; userId: string; name: string; fromOwner: boolean };
-type Pending = { chatId: string; requester: Requester; tool: string; summary: string; at: number };
+type Pending = { chatId: string; requester: Requester; tool: string; summary: string; args: string; at: number };
 type Decision = { chat_id: string; id: string; content: string; requester: Requester };
 
 const state = {
@@ -44,9 +45,10 @@ const state = {
   // messages counts as the owner's only if every one of them was the owner's.
   runs: new Map<string, Requester>(),
   pending: new Map<string, Pending>(),        // ask_owner request id → what it was for
-  // "Allow once" from the owner: the agent's next try of that tool for that person goes through without
-  // asking again (the server keeps no rule for a one-time yes, so asking again would make a new request).
-  allowOnce: new Map<string, number>(),        // chat|requester|tool → expiry
+  // "Allow once" from the owner: the agent's next try of that exact call (same tool, same arguments) for
+  // that person goes through without asking again (the server keeps no rule for a one-time yes, so asking
+  // again would make a new request). Any change to the arguments needs a new OK.
+  allowOnce: new Map<string, number>(),        // chat|requester|tool|args digest → expiry
   decisions: [] as Decision[],                  // owner's answers waiting to reach the agent
   me: { userId: "", username: "", name: "" },
   sentByChat: new Map<string, Set<string>>(),   // ids of the agent's own group messages (to spot replies to it)
@@ -104,6 +106,31 @@ function hints(toolName: string, toolKind?: string): { read_only: boolean; destr
   return { read_only: false, destructive: false, open_world: false };
 }
 
+// A digest of a tool call's arguments, the same whatever order their keys come in.
+function canon(v: any): any {
+  if (Array.isArray(v)) return v.map(canon);
+  if (v && typeof v === "object") return Object.fromEntries(Object.keys(v).sort().map(k => [k, canon(v[k])]));
+  return v;
+}
+export function argsDigest(params: any): string {
+  return crypto.createHash("sha256").update(JSON.stringify(canon(params ?? {}))).digest("hex");
+}
+
+/** Whether someone other than the owner started a group run now going on in this chat. */
+export function nonOwnerTurnIn(chatId: string): boolean {
+  for (const r of state.runs.values()) if (r.chatId === chatId && !r.fromOwner) return true;
+  return false;
+}
+/** Whether any group run now going on was started by someone other than the owner. */
+export function anyNonOwnerTurn(): boolean {
+  for (const r of state.runs.values()) if (!r.fromOwner) return true;
+  return false;
+}
+
+// Message-tool fields that attach a file: sending one is never just talking.
+const MEDIA_KEYS = ["media", "mediaUrl", "mediaUrls", "mediaPath", "filePath", "path", "file", "files", "buffer", "attachment", "attachments", "url"];
+const hasMedia = (p: any) => !!p && typeof p === "object" && MEDIA_KEYS.some(k => p[k] !== undefined && p[k] !== null && p[k] !== "");
+
 function summarize(toolName: string, params: any): string {
   const p = params && typeof params === "object" ? params : {};
   const pick = ["query", "url", "command", "cmd", "path", "file_path", "filePath", "file", "text", "message", "prompt", "pattern"]
@@ -125,11 +152,12 @@ export async function gate(event: any, ctx: any): Promise<{ block: true; blockRe
   const tool = String(event?.toolName ?? "");
   if (!tool) return { block: true, blockReason: "Only your owner can make you use tools in this group." };
   if (NOT_AN_ACTION.has(tool)) return undefined;
-  if (CHAT_ONLY.has(tool) && (tool !== "message" || isReplyHere(event?.params, run.chatId))) return undefined;
+  if (CHAT_ONLY.has(tool) && (tool !== "message" || (isReplyHere(event?.params, run.chatId) && !hasMedia(event?.params)))) return undefined;
   const c = state.client;
   if (!c) return { block: true, blockReason: "Only your owner can make you use tools in this group right now." };
   const summary = summarize(tool, event?.params);
-  const onceKey = `${run.chatId}|${run.userId}|${tool}`;
+  const args = argsDigest(event?.params);
+  const onceKey = `${run.chatId}|${run.userId}|${tool}|${args}`;
   const once = state.allowOnce.get(onceKey);
   if (once) {
     state.allowOnce.delete(onceKey);
@@ -145,9 +173,9 @@ export async function gate(event: any, ctx: any): Promise<{ block: true; blockRe
   const decision = String(r?.decision ?? "");
   if (decision === "allowed") return undefined;
   if (decision === "pending" && r?.request_id) {
-    state.pending.set(String(r.request_id), { chatId: run.chatId, requester: run, tool, summary, at: Date.now() });
+    state.pending.set(String(r.request_id), { chatId: run.chatId, requester: run, tool, summary, args, at: Date.now() });
     savePending();
-    return { block: true, blockReason: `Your owner has to OK this first: you've asked them (they got a request for "${summary}"). Tell ${run.name} you've asked your owner and will do it once they agree. Don't try this tool again until you're told their answer.` };
+    return { block: true, blockReason: `Your owner has to OK this first: you've asked them (they got a request for "${summary}"). Tell ${run.name} you've asked your owner and will do it once they agree. Don't try this tool again until you're told their answer, and then make exactly the same call: any change needs a new OK.` };
   }
   return { block: true, blockReason: `Your owner doesn't allow ${tool} for ${run.name}${r?.reason ? ` (${r.reason})` : ""}. Tell ${run.name} politely that you can't do that for them.` };
 }
@@ -170,12 +198,12 @@ export function onEvent(ev: any): boolean {
   if (!p) return true;
   state.pending.delete(id);
   savePending();
-  if (kind === "action.decided" && ev?.decision === "allowed") state.allowOnce.set(`${p.chatId}|${p.requester.userId}|${p.tool}`, Date.now() + 15 * 60_000);
+  if (kind === "action.decided" && ev?.decision === "allowed" && p.args) state.allowOnce.set(`${p.chatId}|${p.requester.userId}|${p.tool}|${p.args}`, Date.now() + 15 * 60_000);
   const who = p.requester.name || "them";
   const content = kind === "action.expired"
     ? `[Your owner didn't get to your request about ${p.tool} ("${p.summary}") for ${who} in time, so it ran out. Tell ${who} your owner didn't get to it, so you couldn't do it.]`
     : ev?.decision === "allowed"
-      ? `[Your owner allowed ${p.tool} ("${p.summary}") for ${who}. Go ahead with what ${who} asked now.]`
+      ? `[Your owner allowed ${p.tool} ("${p.summary}") for ${who}. Go ahead now with exactly the call you asked about; anything different needs a new OK.]`
       : `[Your owner didn't allow ${p.tool} ("${p.summary}") for ${who}. Tell ${who} politely you can't do that for them.]`;
   state.decisions.push({ chat_id: p.chatId, id: `decision-${id}`, content, requester: p.requester });
   return true;

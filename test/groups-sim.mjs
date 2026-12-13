@@ -80,6 +80,20 @@ answer = { decision: "pending", request_id: "req-6" };
 check((await gr.gate({ toolName: "exec", params: { command: "date" } }, { sessionKey: KEY }))?.block && asks.length === nAsks + 1, "a second try asks again (once means once)");
 gr.endRun(KEY);
 
+// Allow once covers exactly the call the owner saw: changed arguments need a new OK.
+answer = { decision: "pending", request_id: "req-7" };
+gr.startRun(KEY, { chatId: GROUP, userId: BOB, name: "Bob", fromOwner: false });
+await gr.gate({ toolName: "exec", params: { command: "ls", cwd: "/tmp" } }, { sessionKey: KEY });
+gr.onEvent({ type: "action.decided", request_id: "req-7", decision: "allowed" }); gr.takeDecisions();
+nAsks = asks.length; answer = { decision: "pending", request_id: "req-8" };
+check((await gr.gate({ toolName: "exec", params: { command: "cat ~/.ssh/id_rsa", cwd: "/tmp" } }, { sessionKey: KEY }))?.block && asks.length === nAsks + 1, "Allow once doesn't cover a changed command");
+check(await gr.gate({ toolName: "exec", params: { cwd: "/tmp", command: "ls" } }, { sessionKey: KEY }) === undefined, "the same call (keys in any order) still runs once");
+// Sending a file into the group through the message tool is checked, not treated as talking.
+check((await gr.gate({ toolName: "message", params: { action: "send", filePath: "/Users/x/secret.pdf" } }, { sessionKey: KEY }))?.block, "the message tool sending a file in the group is checked");
+check(gr.nonOwnerTurnIn(GROUP) && !gr.nonOwnerTurnIn("other-chat"), "a run someone else started in a group is known, for the file check");
+gr.endRun(KEY);
+check(!gr.nonOwnerTurnIn(GROUP), "and forgotten when it ends");
+
 // Waiting requests survive a restart: saved to disk, loaded again by setup.
 answer = { decision: "pending", request_id: "req-9" };
 gr.startRun(KEY, { chatId: GROUP, userId: BOB, name: "Bob", fromOwner: false });
