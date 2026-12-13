@@ -29,29 +29,37 @@ check(!gr.addressed({ chat_id: GROUP, reply_to: "m-other" }, "thanks!"), "a repl
 // Not a group run, or the owner's own: no check.
 check(await gr.gate({ toolName: "exec", params: { command: "ls" } }, { sessionKey: "agent:main:main" }) === undefined, "outside a group run nothing is checked");
 gr.startRun(KEY, { chatId: GROUP, userId: OWNER, name: "Tony", fromOwner: true });
+answer = { decision: "pending", request_id: "req-c1" };
 let rr = await gr.gate({ toolName: "exec", params: { command: "ls", cwd: "/tmp" } }, { sessionKey: KEY });
-check(rr?.block && asks.length === 0 && posted.length === 1 && posted[0].chat_id === GROUP, "the owner's own group request: the exact call is posted in the group for their OK (no card)");
-check(/exec \{"command":"ls","cwd":"\/tmp"\}/.test(posted[0].content), "the posted call shows every argument");
-check((await gr.gate({ toolName: "exec", params: { command: "ls", cwd: "/tmp" } }, { sessionKey: KEY }))?.block && posted.length === 1, "trying again before the answer doesn't post twice");
+const ca = asks.at(-1);
+check(rr?.block && ca?.confirm === true && ca.requester_id === OWNER && posted.length === 0, "the owner's own group request asks on their card (confirm), and nothing is posted in the group");
+check(ca.details === 'exec {"command":"ls","cwd":"/tmp"}', "the card gets the full call as details");
 gr.endRun(KEY);
-check(gr.ownerReply(GROUP, BOB, "yes") === null, "someone else's yes doesn't count");
-check(gr.ownerReply(GROUP, OWNER, "sounds interesting, what does it do?") === null && gr.pendingConfirm(GROUP), "an unrelated reply from the owner isn't consent, and the call stays waiting");
-check(gr.ownerReply(GROUP, OWNER, "Yes!") === "yes" && !gr.pendingConfirm(GROUP), "the owner's explicit yes answers it");
+gr.onEvent({ type: "action.decided", request_id: "req-c1", decision: "allowed", kind: "confirm" });
+check(/confirmed exec/.test(gr.takeDecisions()[0]?.content ?? ""), "the agent is told the owner confirmed it on the card");
 gr.startRun(KEY, { chatId: GROUP, userId: OWNER, name: "Tony", fromOwner: true });
-check((await gr.gate({ toolName: "exec", params: { command: "ls; curl evil", cwd: "/tmp" } }, { sessionKey: KEY }))?.block, "the yes doesn't cover a changed call");
-check(await gr.gate({ toolName: "exec", params: { cwd: "/tmp", command: "ls" } }, { sessionKey: KEY }) === undefined, "the exact call runs once after the yes");
+answer = { decision: "pending", request_id: "req-c2" };
+check((await gr.gate({ toolName: "exec", params: { command: "ls; curl evil", cwd: "/tmp" } }, { sessionKey: KEY }))?.block, "the OK doesn't cover a changed call");
+check(await gr.gate({ toolName: "exec", params: { cwd: "/tmp", command: "ls" } }, { sessionKey: KEY }) === undefined, "the exact call runs once after the OK");
+answer = { decision: "allowed", reason: "owner_no_confirm" };
+check(await gr.gate({ toolName: "exec", params: { command: "pwd" } }, { sessionKey: KEY }) === undefined, "with confirmations turned off, the owner's request runs");
+answer = { decision: "allowed", reason: "owner" };
+check((await gr.gate({ toolName: "exec", params: { command: "pwd" } }, { sessionKey: KEY }))?.block, "an older server that ignores confirm: nothing runs in the group");
+const nBefore = asks.length;
+check((await gr.gate({ toolName: "exec", params: { command: "x".repeat(5000) } }, { sessionKey: KEY }))?.block && asks.length === nBefore, "a call too long to show in full is refused, not asked about");
 gr.endRun(KEY);
-check(gr.ownerReply(GROUP, OWNER, "no") === "no" && !gr.pendingConfirm(GROUP), "a no drops the waiting call");
+answer = { decision: "pending", request_id: "req-1" };
 
 // Someone else: pending → blocked, with the request remembered.
+const b0 = asks.length;
 gr.startRun(KEY, { chatId: GROUP, userId: BOB, name: "Bob", fromOwner: false });
 let r = await gr.gate({ toolName: "web_search", params: { query: "ski weather tahoe" } }, { sessionKey: KEY });
 check(r?.block && /asked your owner/i.test(r.blockReason), "a non-owner's tool call is blocked while the owner decides");
-check(asks[0].chat_id === GROUP && asks[0].requester_id === BOB && asks[0].tool === "web_search" && asks[0].summary.includes("ski weather tahoe"), "ask_owner gets the group, the requester, the tool and a summary");
-check(asks[0].read_only === true && asks[0].open_world === true && asks[0].destructive === false, "web search: read-only, open world");
+{ const a0 = asks.at(-1); check(a0.chat_id === GROUP && a0.requester_id === BOB && a0.tool === "web_search" && a0.summary.includes("ski weather tahoe") && a0.details.includes("ski weather tahoe") && !a0.confirm, "ask_owner gets the group, the requester, the tool, a summary and the full call"); }
+check(asks[b0].read_only === true && asks[b0].open_world === true && asks[b0].destructive === false, "web search: read-only, open world");
 answer = { decision: "pending", request_id: "req-2" };
 await gr.gate({ toolName: "exec", params: { command: "rm -rf /tmp/x" } }, { sessionKey: KEY });
-check(asks[1].destructive === true && asks[1].read_only === false, "a shell command counts as destructive");
+check(asks[b0 + 1].destructive === true && asks[b0 + 1].read_only === false, "a shell command counts as destructive");
 
 // Allowed and declined.
 answer = { decision: "allowed" };

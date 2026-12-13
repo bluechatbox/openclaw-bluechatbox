@@ -22,7 +22,6 @@ function savePending() {
     state.log?.(`bluechatbox groups: couldn't save waiting requests: ${e?.message ?? e}`);
   }
 }
-const CONFIRM_TTL = 10 * 6e4;
 const state = {
   client: void 0,
   // Per OpenClaw session key: who started the run now going on there. A run made of several queued
@@ -44,10 +43,6 @@ const state = {
   // ids of other people's group messages the agent has had
   groupSessions: /* @__PURE__ */ new Map(),
   // OpenClaw session key → group chat id
-  // Groups carry other people's words, so even the owner's own requests there are confirmed before a tool
-  // runs: the plugin posts the exact call, and only the owner's explicit yes allows it, once.
-  confirms: /* @__PURE__ */ new Map(),
-  // group chat id → the call waiting for the owner's yes
   log: void 0
 };
 function setup(client, me, log) {
@@ -98,29 +93,6 @@ function addressed(m, text) {
   const replyTo = String(m?.reply_to ?? m?.reply_to_id ?? "");
   if (replyTo && state.sentByChat.get(String(m.chat_id))?.has(replyTo)) return true;
   return false;
-}
-const YES = /^\s*(yes|yep|yeah|y|ok|okay|sure|go|go ahead|do it|confirm|confirmed|approve|approved|allow|sí|si|oui|ja|はい|是|好|👍|✅)[\s.!]*$/iu;
-const NO = /^\s*(no|nope|n|cancel|stop|don't|dont|deny|decline|non|nein|いいえ|不|👎|❌)[\s.!]*$/iu;
-function ownerReply(chatId, ownerId, text) {
-  const c = state.confirms.get(chatId);
-  if (!c || c.ownerId !== ownerId) return null;
-  if (Date.now() - c.at > CONFIRM_TTL) {
-    state.confirms.delete(chatId);
-    return null;
-  }
-  if (YES.test(text)) {
-    state.confirms.delete(chatId);
-    state.allowOnce.set(`${chatId}|${ownerId}|${c.tool}|${c.args}`, Date.now() + CONFIRM_TTL);
-    return "yes";
-  }
-  if (NO.test(text)) {
-    state.confirms.delete(chatId);
-    return "no";
-  }
-  return null;
-}
-function pendingConfirm(chatId) {
-  return state.confirms.get(chatId);
 }
 function startRun(sessionKey, r) {
   if (!sessionKey) return;
@@ -180,35 +152,7 @@ async function gate(event, ctx) {
   }
   if (run.fromOwner) {
     if (NOT_AN_ACTION.has(tool) || isTalk(tool, event?.params, run.chatId)) return void 0;
-    const args2 = argsDigest(event?.params);
-    const key = `${run.chatId}|${run.userId}|${tool}|${args2}`;
-    const ok = state.allowOnce.get(key);
-    if (ok) {
-      state.allowOnce.delete(key);
-      if (ok > Date.now()) return void 0;
-    }
-    const cur = state.confirms.get(run.chatId);
-    if (cur && cur.tool === tool && cur.args === args2 && Date.now() - cur.at < CONFIRM_TTL)
-      return { block: true, blockReason: "You've already asked your owner to confirm this call in the group. Wait for their answer; don't ask again." };
-    const c2 = { chatId: run.chatId, ownerId: run.userId, tool, args: args2, summary: summarize(tool, event?.params, 3e3), at: Date.now() };
-    state.confirms.set(run.chatId, c2);
-    try {
-      const msg = { chat_id: run.chatId, content: `\u{1F510} Before I run this, ${run.name}, please confirm. Reply "yes" to allow it once, or "no".
-
-\`\`\`
-${c2.summary}
-\`\`\`` };
-      const r2 = await state.client.call("send_message", msg).catch(async () => {
-        await new Promise((res) => setTimeout(res, 2e3));
-        return state.client.call("send_message", msg);
-      });
-      noteSent(run.chatId, String(r2?.message?.id ?? r2?.message_id ?? r2?.id ?? ""));
-    } catch (e) {
-      state.log?.(`bluechatbox groups: couldn't post the confirmation: ${e?.message ?? e}`);
-      state.confirms.delete(run.chatId);
-      return { block: true, blockReason: `You couldn't ask your owner to confirm ${tool} here, so don't use it now. Tell them.` };
-    }
-    return { block: true, blockReason: `In a group you confirm with your owner before using ${tool}: the exact call has been posted in the group for them. Say nothing more about it now. When they say yes, make exactly the same call (any change needs a new OK); if they say no, don't.` };
+    return ask(run, tool, event, ctx, true);
   }
   if (!tool) return { block: true, blockReason: "Only your owner can make you use tools in this group." };
   if (NOT_AN_ACTION.has(tool)) return void 0;
@@ -219,9 +163,13 @@ ${c2.summary}
     return { block: true, blockReason: "You can only react to messages in this group here." };
   }
   if (CHAT_ONLY.has(tool) && (tool !== "message" || isReplyHere(event?.params, run.chatId) && !hasMedia(event?.params))) return void 0;
+  return ask(run, tool, event, ctx, false);
+}
+const MAX_DETAILS = 4e3;
+async function ask(run, tool, event, ctx, confirm) {
+  const who = confirm ? "your owner" : run.name;
   const c = state.client;
-  if (!c) return { block: true, blockReason: "Only your owner can make you use tools in this group right now." };
-  const summary = summarize(tool, event?.params);
+  if (!c) return { block: true, blockReason: `You can't check with your owner right now, so don't use ${tool || "tools"} here now.` };
   const args = argsDigest(event?.params);
   const onceKey = `${run.chatId}|${run.userId}|${tool}|${args}`;
   const once = state.allowOnce.get(onceKey);
@@ -229,21 +177,27 @@ ${c2.summary}
     state.allowOnce.delete(onceKey);
     if (once > Date.now()) return void 0;
   }
+  const details = summarize(tool, event?.params, Number.MAX_SAFE_INTEGER);
+  if (details.length > MAX_DETAILS)
+    return { block: true, blockReason: `That ${tool} call is too long for your owner to review in full on their approval card, so it can't run here. ${confirm ? "Suggest they ask you in their private chat with you instead." : `Tell ${run.name} you can't do that.`}` };
+  const summary = summarize(tool, event?.params);
   let r;
   try {
-    r = await c.call("ask_owner", { chat_id: run.chatId, requester_id: run.userId, tool, summary, ...hints(tool, event?.toolKind ?? ctx?.toolKind) });
+    r = await c.call("ask_owner", { chat_id: run.chatId, requester_id: run.userId, tool, summary, details, ...confirm ? { confirm: true } : {}, ...hints(tool, event?.toolKind ?? ctx?.toolKind) });
   } catch (e) {
     state.log?.(`bluechatbox groups: ask_owner failed: ${e?.message ?? e}`);
-    return { block: true, blockReason: `You couldn't check with your owner, so you can't use ${tool} for ${run.name} now. Tell them you can't do that right now.` };
+    return { block: true, blockReason: `You couldn't check with your owner, so you can't use ${tool} ${confirm ? "here" : `for ${run.name}`} now. Tell ${confirm ? "them" : run.name} you can't do that right now.` };
   }
   const decision = String(r?.decision ?? "");
+  if (confirm && decision === "allowed" && r?.reason === "owner")
+    return { block: true, blockReason: `In a group you need your owner's confirmation before using ${tool}, and it can't be asked for right now. Suggest they ask you in their private chat with you.` };
   if (decision === "allowed") return void 0;
   if (decision === "pending" && r?.request_id) {
     state.pending.set(String(r.request_id), { chatId: run.chatId, requester: run, tool, summary, args, at: Date.now() });
     savePending();
-    return { block: true, blockReason: `Your owner has to OK this first: you've asked them (they got a request for "${summary}"). Tell ${run.name} you've asked your owner and will do it once they agree. Don't try this tool again until you're told their answer, and then make exactly the same call: any change needs a new OK.` };
+    return { block: true, blockReason: confirm ? `Your owner confirms each tool you use in a group: they've got a card for "${summary}" (only they see it). Tell them briefly you're waiting for their OK on the card. Don't try again until you're told their answer; then make exactly the same call (any change needs a new OK).` : `Your owner has to OK this first: you've asked them (they got a request for "${summary}"). Tell ${run.name} you've asked your owner and will do it once they agree. Don't try this tool again until you're told their answer, and then make exactly the same call: any change needs a new OK.` };
   }
-  return { block: true, blockReason: `Your owner doesn't allow ${tool} for ${run.name}${r?.reason ? ` (${r.reason})` : ""}. Tell ${run.name} politely that you can't do that for them.` };
+  return { block: true, blockReason: `Your owner doesn't allow ${tool} for ${who}${r?.reason ? ` (${r.reason})` : ""}. Tell ${confirm ? "them" : `${run.name} politely`} that you can't do that.` };
 }
 const normTarget = (v) => typeof v === "string" ? v.trim().replace(/^bluechatbox:/i, "").replace(/^group:/i, "").trim().toLowerCase() : typeof v === "number" ? String(v) : "";
 const DEST_KEYS = ["target", "to", "chatId", "chat_id", "channelId", "threadId", "messageThreadId", "thread_id", "conversationId"];
@@ -273,7 +227,7 @@ function onEvent(ev) {
   savePending();
   if (kind === "action.decided" && ev?.decision === "allowed" && p.args) state.allowOnce.set(`${p.chatId}|${p.requester.userId}|${p.tool}|${p.args}`, Date.now() + 15 * 6e4);
   const who = p.requester.name || "them";
-  const content = kind === "action.expired" ? `[Your owner didn't get to your request about ${p.tool} ("${p.summary}") for ${who} in time, so it ran out. Tell ${who} your owner didn't get to it, so you couldn't do it.]` : ev?.decision === "allowed" ? `[Your owner allowed ${p.tool} ("${p.summary}") for ${who}. Go ahead now with exactly the call you asked about; anything different needs a new OK.]` : `[Your owner didn't allow ${p.tool} ("${p.summary}") for ${who}. Tell ${who} politely you can't do that for them.]`;
+  const content = kind === "action.expired" && p.requester.fromOwner ? `[Your owner didn't confirm ${p.tool} ("${p.summary}") in time, so it ran out. Don't make that call unless they ask again.]` : kind === "action.expired" ? `[Your owner didn't get to your request about ${p.tool} ("${p.summary}") for ${who} in time, so it ran out. Tell ${who} your owner didn't get to it, so you couldn't do it.]` : ev?.decision === "allowed" ? p.requester.fromOwner ? `[Your owner confirmed ${p.tool} ("${p.summary}") on their card. Make exactly that call now; anything different needs a new OK.]` : `[Your owner allowed ${p.tool} ("${p.summary}") for ${who}. Go ahead now with exactly the call you asked about; anything different needs a new OK.]` : p.requester.fromOwner ? `[Your owner declined ${p.tool} ("${p.summary}") on their card. Don't make that call.]` : `[Your owner didn't allow ${p.tool} ("${p.summary}") for ${who}. Tell ${who} politely you can't do that for them.]`;
   state.decisions.push({ chat_id: p.chatId, id: `decision-${id}`, content, requester: p.requester });
   return true;
 }
@@ -302,8 +256,6 @@ export {
   noteSeen,
   noteSent,
   onEvent,
-  ownerReply,
-  pendingConfirm,
   sentHere,
   setup,
   startRun,
