@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.7.4";
+const PLUGIN_VERSION = "0.8.0";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
