@@ -66,6 +66,12 @@ function noteSeen(chatId, messageId) {
   if (s.size > 1e3) s.delete(s.values().next().value);
   state.seenByChat.set(chatId, s);
 }
+function sentHere(chatId, messageId) {
+  return !!state.sentByChat.get(chatId)?.has(messageId);
+}
+function knownGroup(chatId) {
+  return state.sentByChat.has(chatId) || state.seenByChat.has(chatId) || [...state.groupSessions.values()].includes(chatId);
+}
 function inGroup(chatId, messageId) {
   return !!(state.seenByChat.get(chatId)?.has(messageId) || state.sentByChat.get(chatId)?.has(messageId));
 }
@@ -213,11 +219,13 @@ export {
   inGroup,
   isGroup,
   isLimitError,
+  knownGroup,
   nonOwnerSession,
   nonOwnerTurnIn,
   noteSeen,
   noteSent,
   onEvent,
+  sentHere,
   setup,
   startRun,
   takeDecisions

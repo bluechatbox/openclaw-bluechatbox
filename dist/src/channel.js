@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.8.2";
+const PLUGIN_VERSION = "0.8.3";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -507,7 +507,33 @@ const bluechatboxPlugin = {
       }
       const noteReaction = async (x) => {
         const user = x?.user ?? {};
-        if (!sc.isOwnerChat(x?.chat_id) || !x?.message_id || !x?.emoji || user.is_agent) return;
+        if (!x?.message_id || !x?.emoji || user.is_agent) return;
+        const inGroupChat = !sc.isOwnerChat(x.chat_id) && gr.knownGroup(String(x.chat_id));
+        if (inGroupChat) {
+          if (!gr.sentHere(String(x.chat_id), String(x.message_id))) return;
+          const S0 = systemEventSdk;
+          if (typeof S0.enqueueRoutedSystemEvent !== "function") return;
+          let ex = "";
+          try {
+            const rr = await client.call("read_messages", { chat_id: x.chat_id, limit: 100 }, signal);
+            const f = extractMessages(rr).find((y) => String(y.id) === String(x.message_id));
+            const b = f ? parseAttachments(String(f.content ?? "")).text.replace(/\s+/g, " ").trim() : "";
+            ex = b ? ` "${b.length > 120 ? b.slice(0, 120) + "\u2026" : b}"` : "";
+          } catch {
+          }
+          const uname = String(user.username ?? "").replace(/^@/, "");
+          const who0 = `${user.name ?? "Someone"}${uname ? ` (@${uname})` : ""}${creds.ownerUserId && String(user.user_id ?? "") === creds.ownerUserId ? ", your owner," : ""}`;
+          const text0 = x.action === "removed" ? `BlueChatBox reaction removed in the group: ${who0} took back ${x.emoji} on your message${ex}. No need to reply.` : `BlueChatBox reaction in the group: ${who0} reacted ${x.emoji} to your message${ex}. No need to reply.`;
+          const route0 = groupRoute(String(x.chat_id));
+          S0.enqueueRoutedSystemEvent(
+            text0,
+            { agentId: route0.agentId, sessionKey: route0.sessionKey },
+            { contextKey: `bluechatbox:reaction:${x.action}:${x.message_id}:${x.emoji}:${user.user_id ?? ""}` }
+          );
+          dbg("group reaction", text0);
+          return;
+        }
+        if (!sc.isOwnerChat(x?.chat_id)) return;
         if (creds.ownerUserId && String(user.user_id ?? "") !== creds.ownerUserId) return;
         const S = systemEventSdk, R = routingSdk;
         if (typeof S.enqueueRoutedSystemEvent !== "function" || typeof R.resolveAgentRoute !== "function") return;

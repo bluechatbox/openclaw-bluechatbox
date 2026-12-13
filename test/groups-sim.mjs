@@ -103,6 +103,7 @@ gr.endRun(KEY);
 check(!gr.nonOwnerTurnIn(GROUP), "and forgotten when it ends");
 check(gr.groupChatOf("agent:main:bluechatbox:group:g-2") === "g-2" && gr.groupChatOf("agent:main:main") === undefined, "a group session is recognised from its key, even before a run");
 check(gr.inGroup(GROUP, "m-agent-1") && !gr.inGroup(GROUP, "m-owner-private"), "a group's messages are told apart from others");
+check(gr.sentHere(GROUP, "m-agent-1") && !gr.sentHere(GROUP, "m-bob-1") && gr.knownGroup(GROUP) && !gr.knownGroup("owner-main"), "reactions are passed on only for the agent's own group messages");
 
 // Waiting requests survive a restart: saved to disk, loaded again by setup.
 answer = { decision: "pending", request_id: "req-9" };

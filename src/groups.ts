@@ -80,6 +80,15 @@ export function noteSeen(chatId: string, messageId?: string) {
   s.add(String(messageId)); if (s.size > 1000) s.delete(s.values().next().value as string);
   state.seenByChat.set(chatId, s);
 }
+/** Whether a message is one the agent itself sent in this group. */
+export function sentHere(chatId: string, messageId: string): boolean {
+  return !!state.sentByChat.get(chatId)?.has(messageId);
+}
+/** Whether a chat is a group the agent has been talking in. */
+export function knownGroup(chatId: string): boolean {
+  return state.sentByChat.has(chatId) || state.seenByChat.has(chatId) || [...state.groupSessions.values()].includes(chatId);
+}
+
 /** Whether a message is one of this group's (seen or sent by the agent here). */
 export function inGroup(chatId: string, messageId: string): boolean {
   return !!(state.seenByChat.get(chatId)?.has(messageId) || state.sentByChat.get(chatId)?.has(messageId));
