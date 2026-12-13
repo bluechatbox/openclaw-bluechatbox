@@ -44,6 +44,9 @@ const state = {
   // messages counts as the owner's only if every one of them was the owner's.
   runs: new Map<string, Requester>(),
   pending: new Map<string, Pending>(),        // ask_owner request id → what it was for
+  // "Allow once" from the owner: the agent's next try of that tool for that person goes through without
+  // asking again (the server keeps no rule for a one-time yes, so asking again would make a new request).
+  allowOnce: new Map<string, number>(),        // chat|requester|tool → expiry
   decisions: [] as Decision[],                  // owner's answers waiting to reach the agent
   me: { userId: "", username: "", name: "" },
   sentByChat: new Map<string, Set<string>>(),   // ids of the agent's own group messages (to spot replies to it)
@@ -126,6 +129,12 @@ export async function gate(event: any, ctx: any): Promise<{ block: true; blockRe
   const c = state.client;
   if (!c) return { block: true, blockReason: "Only your owner can make you use tools in this group right now." };
   const summary = summarize(tool, event?.params);
+  const onceKey = `${run.chatId}|${run.userId}|${tool}`;
+  const once = state.allowOnce.get(onceKey);
+  if (once) {
+    state.allowOnce.delete(onceKey);
+    if (once > Date.now()) return undefined;   // used up by this call
+  }
   let r: any;
   try {
     r = await c.call("ask_owner", { chat_id: run.chatId, requester_id: run.userId, tool, summary, ...hints(tool, event?.toolKind ?? ctx?.toolKind) });
@@ -161,6 +170,7 @@ export function onEvent(ev: any): boolean {
   if (!p) return true;
   state.pending.delete(id);
   savePending();
+  if (kind === "action.decided" && ev?.decision === "allowed") state.allowOnce.set(`${p.chatId}|${p.requester.userId}|${p.tool}`, Date.now() + 15 * 60_000);
   const who = p.requester.name || "them";
   const content = kind === "action.expired"
     ? `[Your owner didn't get to your request about ${p.tool} ("${p.summary}") for ${who} in time, so it ran out. Tell ${who} your owner didn't get to it, so you couldn't do it.]`

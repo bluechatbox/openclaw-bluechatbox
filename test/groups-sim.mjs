@@ -68,16 +68,28 @@ check(/didn't get to/.test(d[1].content), "expired: the agent is told to say the
 check(gr.takeDecisions().length === 0, "each answer is passed once");
 check(gr.isLimitError(new Error("send_message: agent_rate_limited")) && !gr.isLimitError(new Error("other")), "limit errors are recognised");
 
+// "Allow once": the agent's retry goes through without a new request, and only once.
+answer = { decision: "pending", request_id: "req-5" };
+gr.startRun(KEY, { chatId: GROUP, userId: BOB, name: "Bob", fromOwner: false });
+let blocked = await gr.gate({ toolName: "exec", params: { command: "date" } }, { sessionKey: KEY });
+check(blocked?.block, "exec for Bob: asked, blocked for now");
+gr.onEvent({ type: "action.decided", request_id: "req-5", decision: "allowed", remember: "once" }); gr.takeDecisions();
+let nAsks = asks.length;
+check(await gr.gate({ toolName: "exec", params: { command: "date" } }, { sessionKey: KEY }) === undefined && asks.length === nAsks, "after Allow once the retry runs without asking again");
+answer = { decision: "pending", request_id: "req-6" };
+check((await gr.gate({ toolName: "exec", params: { command: "date" } }, { sessionKey: KEY }))?.block && asks.length === nAsks + 1, "a second try asks again (once means once)");
+gr.endRun(KEY);
+
 // Waiting requests survive a restart: saved to disk, loaded again by setup.
 answer = { decision: "pending", request_id: "req-9" };
 gr.startRun(KEY, { chatId: GROUP, userId: BOB, name: "Bob", fromOwner: false });
-await gr.gate({ toolName: "web_search", params: { query: "tahoe" } }, { sessionKey: KEY });
+await gr.gate({ toolName: "browser", params: { url: "https://example.com" } }, { sessionKey: KEY });
 gr.endRun(KEY);
 const file = path.join(process.env.OPENCLAW_STATE_DIR, "bluechatbox", "group-requests.json");
 check(JSON.parse(fs.readFileSync(file, "utf8"))["req-9"]?.chatId === GROUP, "a waiting request is saved to disk");
 gr._state.pending.clear();                       // as after a gateway restart
 gr.setup(client, { userId: "u-agent", username: "openclaw_test", name: "OpenClaw Test" });
-check(gr.onEvent({ type: "action.decided", request_id: "req-9", decision: "declined" }) && /didn't allow web_search/.test(gr.takeDecisions()[0]?.content ?? ""), "after a restart the owner's answer still reaches the agent");
+check(gr.onEvent({ type: "action.decided", request_id: "req-9", decision: "declined" }) && /didn't allow browser/.test(gr.takeDecisions()[0]?.content ?? ""), "after a restart the owner's answer still reaches the agent");
 check(!JSON.parse(fs.readFileSync(file, "utf8"))["req-9"], "and it's removed from disk once answered");
 
 console.log(`\nAll ${ok} checks passed.`);

@@ -28,6 +28,10 @@ const state = {
   runs: /* @__PURE__ */ new Map(),
   pending: /* @__PURE__ */ new Map(),
   // ask_owner request id → what it was for
+  // "Allow once" from the owner: the agent's next try of that tool for that person goes through without
+  // asking again (the server keeps no rule for a one-time yes, so asking again would make a new request).
+  allowOnce: /* @__PURE__ */ new Map(),
+  // chat|requester|tool → expiry
   decisions: [],
   // owner's answers waiting to reach the agent
   me: { userId: "", username: "", name: "" },
@@ -96,6 +100,12 @@ async function gate(event, ctx) {
   const c = state.client;
   if (!c) return { block: true, blockReason: "Only your owner can make you use tools in this group right now." };
   const summary = summarize(tool, event?.params);
+  const onceKey = `${run.chatId}|${run.userId}|${tool}`;
+  const once = state.allowOnce.get(onceKey);
+  if (once) {
+    state.allowOnce.delete(onceKey);
+    if (once > Date.now()) return void 0;
+  }
   let r;
   try {
     r = await c.call("ask_owner", { chat_id: run.chatId, requester_id: run.userId, tool, summary, ...hints(tool, event?.toolKind ?? ctx?.toolKind) });
@@ -127,6 +137,7 @@ function onEvent(ev) {
   if (!p) return true;
   state.pending.delete(id);
   savePending();
+  if (kind === "action.decided" && ev?.decision === "allowed") state.allowOnce.set(`${p.chatId}|${p.requester.userId}|${p.tool}`, Date.now() + 15 * 6e4);
   const who = p.requester.name || "them";
   const content = kind === "action.expired" ? `[Your owner didn't get to your request about ${p.tool} ("${p.summary}") for ${who} in time, so it ran out. Tell ${who} your owner didn't get to it, so you couldn't do it.]` : ev?.decision === "allowed" ? `[Your owner allowed ${p.tool} ("${p.summary}") for ${who}. Go ahead with what ${who} asked now.]` : `[Your owner didn't allow ${p.tool} ("${p.summary}") for ${who}. Tell ${who} politely you can't do that for them.]`;
   state.decisions.push({ chat_id: p.chatId, id: `decision-${id}`, content, requester: p.requester });
