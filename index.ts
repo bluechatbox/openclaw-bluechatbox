@@ -2,13 +2,18 @@ import { defineChannelPluginEntry } from "openclaw/plugin-sdk/channel-core";
 import { bluechatboxPlugin } from "./src/channel.js";
 import { connect, status, disconnect } from "./src/connect.js";
 import { registerBluechatboxTools } from "./src/tools.js";
+import { gate } from "./src/groups.js";
 
 export default defineChannelPluginEntry({
   id: "bluechatbox",
   name: "BlueChatBox",
   description: "BlueChatBox channel",
   plugin: bluechatboxPlugin,
-  registerFull(api: any) { registerBluechatboxTools(api); },
+  registerFull(api: any) {
+    registerBluechatboxTools(api);
+    // Groups: a tool call in a turn someone other than the owner started asks the owner first (ask_owner).
+    if (typeof api.on === "function") api.on("before_tool_call", (event: any, ctx: any) => gate(event, ctx), { timeoutMs: 12000 });
+  },
   registerCliMetadata(api: any) {
     api.registerCli(({ program }: any) => {
       const bcb = program.command("bluechatbox").description("BlueChatBox");

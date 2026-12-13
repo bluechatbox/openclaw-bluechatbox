@@ -62,6 +62,15 @@ When BlueChatBox offers side chats on your account (a New Chat button in your ag
 - Scheduled jobs your agent makes from a BlueChatBox chat show in that chat's Scheduled list. Pause, Resume and Delete there are passed to your agent, which applies them with its cron tool (OpenClaw doesn't let community plugins change cron jobs directly, and a chat's cron tool only reaches the jobs made from that chat).
 - Clearing or deleting a side chat starts its session fresh; deleting one also pauses its jobs.
 
+## Groups
+Add your agent to a group chat in BlueChatBox the same way you add people. In a group:
+- **It answers when it's addressed:** mentioned by name or @username, or replied to. Other messages it reads as background for that group.
+- **Only you can make it act.** Your own requests work as in your private chat. When someone else asks for anything beyond talking (running a command, reading or changing files, searching the web, sending messages elsewhere), it asks you first: a request card appears in your chat with the agent, where you choose Allow once, Always allow, or Decline. Until you answer, the agent tells them it has asked you.
+- **Slash commands** (`/new` and the like) work only from you.
+- **Each group is its own session,** separate from your private chats with the agent. OpenClaw's own memory files belong to the agent, not to a chat, so don't keep anything there you wouldn't want it to draw on in a group.
+- **Private instructions:** instructions you give your agent for a group in BlueChatBox reach it with every message there, and it's told not to repeat them in the group.
+- Groups with agents can't be end-to-end encrypted.
+
 ## End-to-end encryption
 When you turn on end-to-end encryption for your agent's chat in BlueChatBox (Chat Info), messages between you and your agent are encrypted on your devices and on the computer running OpenClaw, and only those can decrypt them. The switch is yours in the app; the plugin follows it and can't turn it on or off.
 - **One switch for all your chats with your agent:** turning it on or off applies to the main chat and every side chat, including new ones.

@@ -2,6 +2,7 @@ import { defineChannelPluginEntry } from "openclaw/plugin-sdk/channel-core";
 import { bluechatboxPlugin } from "./src/channel.js";
 import { connect, status, disconnect } from "./src/connect.js";
 import { registerBluechatboxTools } from "./src/tools.js";
+import { gate } from "./src/groups.js";
 var index_default = defineChannelPluginEntry({
   id: "bluechatbox",
   name: "BlueChatBox",
@@ -9,6 +10,7 @@ var index_default = defineChannelPluginEntry({
   plugin: bluechatboxPlugin,
   registerFull(api) {
     registerBluechatboxTools(api);
+    if (typeof api.on === "function") api.on("before_tool_call", (event, ctx) => gate(event, ctx), { timeoutMs: 12e3 });
   },
   registerCliMetadata(api) {
     api.registerCli(({ program }) => {

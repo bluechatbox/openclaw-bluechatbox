@@ -1,0 +1,67 @@
+// Offline test of src/groups.ts: who a group run is for, the tool check (ask_owner) and the owner's answers.
+// Run after `npm run build`: node test/groups-sim.mjs
+import path from "node:path";
+const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const gr = await import(path.join(root, "dist/src/groups.js"));
+let ok = 0;
+const check = (cond, what) => { if (!cond) { console.error("FAIL:", what); process.exit(1); } ok++; console.log("ok:", what); };
+
+const GROUP = "g-1", OWNER = "u-owner", BOB = "u-bob", KEY = "agent:main:bluechatbox:group:g-1";
+let answer = { decision: "pending", request_id: "req-1" }; const asks = [];
+const client = { call: async (tool, args) => { if (tool !== "ask_owner") throw new Error("unexpected " + tool); asks.push(args); if (answer instanceof Error) throw answer; return answer; } };
+gr.setup(client, { userId: "u-agent", username: "openclaw_test", name: "OpenClaw Test" });
+
+// Addressed: @username, name, reply to the agent's message; not: anything else.
+check(gr.addressed({ chat_id: GROUP }, "hey @openclaw_test what's up"), "@username addresses the agent");
+check(gr.addressed({ chat_id: GROUP }, "OpenClaw Test, can you help?"), "its name addresses the agent");
+check(!gr.addressed({ chat_id: GROUP }, "what's for lunch?"), "an unrelated message doesn't");
+check(!gr.addressed({ chat_id: GROUP }, "openclaw_testing is a word"), "a longer word that starts with its name doesn't");
+gr.noteSent(GROUP, "m-agent-1");
+check(gr.addressed({ chat_id: GROUP, reply_to: "m-agent-1" }, "thanks!"), "a reply to the agent's message addresses it");
+check(!gr.addressed({ chat_id: GROUP, reply_to: "m-other" }, "thanks!"), "a reply to someone else's message doesn't");
+
+// Not a group run, or the owner's own: no check.
+check(await gr.gate({ toolName: "exec", params: { command: "ls" } }, { sessionKey: "agent:main:main" }) === undefined, "outside a group run nothing is checked");
+gr.startRun(KEY, { chatId: GROUP, userId: OWNER, name: "Tony", fromOwner: true });
+check(await gr.gate({ toolName: "exec", params: { command: "ls" } }, { sessionKey: KEY }) === undefined && asks.length === 0, "the owner's own group request runs without asking");
+gr.endRun(KEY);
+
+// Someone else: pending → blocked, with the request remembered.
+gr.startRun(KEY, { chatId: GROUP, userId: BOB, name: "Bob", fromOwner: false });
+let r = await gr.gate({ toolName: "web_search", params: { query: "ski weather tahoe" } }, { sessionKey: KEY });
+check(r?.block && /asked your owner/i.test(r.blockReason), "a non-owner's tool call is blocked while the owner decides");
+check(asks[0].chat_id === GROUP && asks[0].requester_id === BOB && asks[0].tool === "web_search" && asks[0].summary.includes("ski weather tahoe"), "ask_owner gets the group, the requester, the tool and a summary");
+check(asks[0].read_only === true && asks[0].open_world === true && asks[0].destructive === false, "web search: read-only, open world");
+answer = { decision: "pending", request_id: "req-2" };
+await gr.gate({ toolName: "exec", params: { command: "rm -rf /tmp/x" } }, { sessionKey: KEY });
+check(asks[1].destructive === true && asks[1].read_only === false, "a shell command counts as destructive");
+
+// Allowed and declined.
+answer = { decision: "allowed" };
+check(await gr.gate({ toolName: "web_search", params: { query: "x" } }, { sessionKey: KEY }) === undefined, "allowed → the call runs");
+answer = { decision: "declined", reason: "never" };
+r = await gr.gate({ toolName: "write", params: { path: "a.txt" } }, { sessionKey: KEY });
+check(r?.block && /politely/.test(r.blockReason), "declined → blocked, and the agent is told to say no politely");
+answer = new Error("network down");
+r = await gr.gate({ toolName: "read", params: { path: "a.txt" } }, { sessionKey: KEY });
+check(r?.block, "if asking fails, the call stays blocked");
+const n = asks.length;
+check(await gr.gate({ toolName: "react", params: {} }, { sessionKey: KEY }) === undefined && asks.length === n, "reacting is just talking: no asking");
+check((await gr.gate({ toolName: "message", params: { action: "send", target: "telegram:123" } }, { sessionKey: KEY }))?.block, "sending a message somewhere else is checked");
+
+// A queued owner message doesn't turn a non-owner run into the owner's.
+gr.startRun(KEY, { chatId: GROUP, userId: OWNER, name: "Tony", fromOwner: true });
+check(gr._state.runs.get(KEY).fromOwner === false, "an owner follow-up joining Bob's run keeps it Bob's");
+gr.endRun(KEY);
+
+// The owner's answers become messages for the agent in that group.
+check(gr.onEvent({ type: "action.decided", request_id: "req-1", decision: "allowed" }), "action.decided is handled");
+check(gr.onEvent({ type: "action.expired", request_id: "req-2" }), "action.expired is handled");
+check(!gr.onEvent({ type: "chat.created" }), "other events are left alone");
+const d = gr.takeDecisions();
+check(d.length === 2 && d[0].chat_id === GROUP && /allowed web_search/.test(d[0].content) && d[0].requester.userId === BOB, "allowed: the agent is told to go ahead, as Bob's request");
+check(/didn't answer in time/.test(d[1].content), "expired: the agent is told it ran out");
+check(gr.takeDecisions().length === 0, "each answer is passed once");
+check(gr.isLimitError(new Error("send_message: agent_rate_limited")) && !gr.isLimitError(new Error("other")), "limit errors are recognised");
+
+console.log(`\nAll ${ok} checks passed.`);

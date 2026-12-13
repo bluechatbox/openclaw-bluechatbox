@@ -1,0 +1,151 @@
+// Groups: the agent in BlueChatBox group chats (rules: BlueChatBox's "agents in groups", 11 Dec 2026).
+//
+// - Each group is its own OpenClaw session (never the owner's direct chat), so the owner's private
+//   chats don't reach it.
+// - The agent answers only when addressed: mentioned by @username or name, or replied to.
+// - Only the owner's messages can make it act. For anyone else, every tool call first goes through
+//   BlueChatBox's ask_owner: the owner gets a card in their own chat with the agent. Allowed → the call
+//   runs. Declined → blocked. Pending → blocked for now; when the owner answers, the agent is told in
+//   that group and carries on (a retried call then finds the request already allowed).
+// - This file keeps who started each group run, does the tool check (registered as OpenClaw's
+//   before_tool_call hook) and turns the owner's answers into notes for the agent.
+import type { BcbClient } from "./client.js";
+
+export type Requester = { chatId: string; userId: string; name: string; fromOwner: boolean };
+type Pending = { chatId: string; requester: Requester; tool: string; summary: string; at: number };
+type Decision = { chat_id: string; id: string; content: string; requester: Requester };
+
+const state = {
+  client: undefined as BcbClient | undefined,
+  // Per OpenClaw session key: who started the run now going on there. A run made of several queued
+  // messages counts as the owner's only if every one of them was the owner's.
+  runs: new Map<string, Requester>(),
+  pending: new Map<string, Pending>(),        // ask_owner request id → what it was for
+  decisions: [] as Decision[],                  // owner's answers waiting to reach the agent
+  me: { userId: "", username: "", name: "" },
+  sentByChat: new Map<string, Set<string>>(),   // ids of the agent's own group messages (to spot replies to it)
+  log: undefined as undefined | ((s: string) => void),
+};
+
+export function setup(client: BcbClient, me: { userId?: string; username?: string; name?: string }, log?: (s: string) => void) {
+  state.client = client;
+  state.me = { userId: me.userId ?? "", username: (me.username ?? "").replace(/^@/, ""), name: me.name ?? "" };
+  state.log = log;
+}
+export const isGroup = (m: any) => m?.chat_kind === "group";
+
+/** Remember a message the agent sent in a group, so a reply to it counts as addressing the agent. */
+export function noteSent(chatId: string, messageId?: string) {
+  if (!messageId) return;
+  const s = state.sentByChat.get(chatId) ?? new Set<string>();
+  s.add(String(messageId)); if (s.size > 500) s.delete(s.values().next().value as string);
+  state.sentByChat.set(chatId, s);
+}
+
+/** Whether a group message is for the agent: an @mention or its name, or a reply to one of its messages. */
+export function addressed(m: any, text: string): boolean {
+  const t = text.toLowerCase();
+  const u = state.me.username.toLowerCase(), n = state.me.name.toLowerCase().trim();
+  if (u && t.includes(`@${u}`)) return true;
+  if (n && new RegExp(`(^|[^\\p{L}\\p{N}])@?${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^\\p{L}\\p{N}]|$)`, "iu").test(text)) return true;
+  if (Array.isArray(m?.mentions) && m.mentions.some((x: any) => String(x?.user_id ?? x) === state.me.userId)) return true;
+  const replyTo = String(m?.reply_to ?? m?.reply_to_id ?? "");
+  if (replyTo && state.sentByChat.get(String(m.chat_id))?.has(replyTo)) return true;
+  return false;
+}
+
+/** Called when a group message is dispatched to the agent: records who the run is for. */
+export function startRun(sessionKey: string | undefined, r: Requester) {
+  if (!sessionKey) return;
+  const cur = state.runs.get(sessionKey);
+  // A queued follow-up joins the current run: it stays the owner's only if both are, and the
+  // requester shown to the owner is the non-owner one.
+  state.runs.set(sessionKey, cur && cur.chatId === r.chatId && r.fromOwner ? cur : r);
+}
+export function endRun(sessionKey: string | undefined) { if (sessionKey) state.runs.delete(sessionKey); }
+
+// Hints for ask_owner, from OpenClaw's tool kind when it gives one, else from the tool's name.
+function hints(toolName: string, toolKind?: string): { read_only: boolean; destructive: boolean; open_world: boolean } {
+  const k = String(toolKind ?? "").toLowerCase(), n = toolName.toLowerCase();
+  const has = (...w: string[]) => w.some(x => k.includes(x) || n.includes(x));
+  if (has("exec", "shell", "bash", "process", "runtime", "spawn", "terminal", "code_execution", "apply_patch")) return { read_only: false, destructive: true, open_world: false };
+  if (has("web_search", "web_fetch", "search", "fetch", "browse", "http", "url")) return { read_only: true, destructive: false, open_world: true };
+  if (has("delete", "remove", "rm", "trash")) return { read_only: false, destructive: true, open_world: false };
+  if (has("write", "edit", "patch", "create", "update", "move", "rename")) return { read_only: false, destructive: false, open_world: false };
+  if (has("read", "list", "get", "view", "glob", "grep", "find", "ls")) return { read_only: true, destructive: false, open_world: false };
+  if (has("message", "send", "email", "post", "browser", "click", "type", "cron", "schedule")) return { read_only: false, destructive: false, open_world: true };
+  return { read_only: false, destructive: false, open_world: false };
+}
+
+function summarize(toolName: string, params: any): string {
+  const p = params && typeof params === "object" ? params : {};
+  const pick = ["query", "url", "command", "cmd", "path", "file_path", "filePath", "file", "text", "message", "prompt", "pattern"]
+    .map(k => p[k]).find(v => typeof v === "string" && v.trim());
+  const s = String(pick ?? (Object.keys(p).length ? JSON.stringify(p) : "")).replace(/\s+/g, " ").trim();
+  return (s ? `${toolName}: ${s}` : toolName).slice(0, 200);
+}
+
+// Tools that only talk inside the conversation (replying, reacting) need no asking: chatting does not.
+const CHAT_ONLY = new Set(["message", "react", "bluechatbox_react", "bluechatbox_choices"]);
+
+/** OpenClaw's before_tool_call hook. Returns a block for a non-owner group turn the owner hasn't allowed. */
+export async function gate(event: any, ctx: any): Promise<{ block: true; blockReason: string } | undefined> {
+  const run = ctx?.sessionKey ? state.runs.get(String(ctx.sessionKey)) : undefined;
+  if (!run || run.fromOwner) return undefined;                     // not a BlueChatBox group turn, or the owner's own
+  const tool = String(event?.toolName ?? "");
+  if (!tool) return { block: true, blockReason: "Only your owner can make you use tools in this group." };
+  if (CHAT_ONLY.has(tool) && (tool !== "message" || isReplyHere(event?.params, run.chatId))) return undefined;
+  const c = state.client;
+  if (!c) return { block: true, blockReason: "Only your owner can make you use tools in this group right now." };
+  const summary = summarize(tool, event?.params);
+  let r: any;
+  try {
+    r = await c.call("ask_owner", { chat_id: run.chatId, requester_id: run.userId, tool, summary, ...hints(tool, event?.toolKind ?? ctx?.toolKind) });
+  } catch (e: any) {
+    state.log?.(`bluechatbox groups: ask_owner failed: ${e?.message ?? e}`);
+    return { block: true, blockReason: `You couldn't check with your owner, so you can't use ${tool} for ${run.name} now. Tell them you can't do that right now.` };
+  }
+  const decision = String(r?.decision ?? "");
+  if (decision === "allowed") return undefined;
+  if (decision === "pending" && r?.request_id) {
+    state.pending.set(String(r.request_id), { chatId: run.chatId, requester: run, tool, summary, at: Date.now() });
+    return { block: true, blockReason: `Your owner has to OK this first: you've asked them (they got a request for "${summary}"). Tell ${run.name} you've asked your owner and will do it once they agree. Don't try this tool again until you're told their answer.` };
+  }
+  return { block: true, blockReason: `Your owner doesn't allow ${tool} for ${run.name}${r?.reason ? ` (${r.reason})` : ""}. Tell ${run.name} politely that you can't do that for them.` };
+}
+
+// The message tool replying in the same group is just talking; sending anywhere else is not.
+function isReplyHere(params: any, chatId: string): boolean {
+  const p = params ?? {};
+  const action = String(p.action ?? "send");
+  if (!["send", "reply", "react"].includes(action)) return false;
+  const target = String(p.target ?? p.to ?? p.chatId ?? p.chat_id ?? "");
+  return !target || target.includes(chatId);
+}
+
+/** The owner answered (action.decided) or the request ran out (action.expired): queue a note for the agent. */
+export function onEvent(ev: any): boolean {
+  const kind = String(ev?.type ?? "");
+  if (kind !== "action.decided" && kind !== "action.expired") return false;
+  const id = String(ev?.request_id ?? "");
+  const p = state.pending.get(id);
+  if (!p) return true;
+  state.pending.delete(id);
+  const who = p.requester.name || "them";
+  const content = kind === "action.expired"
+    ? `[Your owner didn't answer in time about ${p.tool} ("${p.summary}") for ${who}. Tell ${who} you couldn't do it.]`
+    : ev?.decision === "allowed"
+      ? `[Your owner allowed ${p.tool} ("${p.summary}") for ${who}. Go ahead with what ${who} asked now.]`
+      : `[Your owner didn't allow ${p.tool} ("${p.summary}") for ${who}. Tell ${who} politely you can't do that for them.]`;
+  state.decisions.push({ chat_id: p.chatId, id: `decision-${id}`, content, requester: p.requester });
+  return true;
+}
+
+/** Owner answers waiting to be passed to the agent, as messages for the poll loop (taken once). */
+export function takeDecisions(): Decision[] { return state.decisions.splice(0); }
+
+/** BlueChatBox's limits for agents in groups (agent_rate_limited, agent_paused): don't retry in a loop. */
+export function isLimitError(e: any): boolean { return /agent_rate_limited|agent_paused/.test(String(e?.message ?? e)); }
+
+// For tests.
+export const _state = state;

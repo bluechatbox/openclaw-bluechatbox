@@ -11,6 +11,7 @@ import { BcbClient, loadCreds, saveCreds } from "./client.js";
 import { lastInbound } from "./tools.js";
 import { bluechatboxActions } from "./actions.js";
 import * as sc from "./sidechats.js";
+import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
@@ -182,13 +183,13 @@ async function dispatchDm(e: any) {
   const build = e.channelRuntime?.inbound?.buildContext ?? buildChannelInboundEventContext;
   const ctxPayload = await Promise.resolve(build({
     channel: e.channel, accountId: route.accountId, provider: e.provider, surface: e.surface, messageId: e.messageId, messageIdFull: e.messageId, timestamp: e.timestamp,
-    from: e.senderAddress, sender: { id: e.senderId, name: e.conversationLabel },
-    conversation: { kind: "direct", id: e.peer.id, routePeer: e.peer, label: e.conversationLabel, ...(e.threadId ? { threadId: e.threadId } : {}) },
+    from: e.senderAddress, sender: { id: e.senderId, name: e.senderName ?? e.conversationLabel },
+    conversation: { kind: e.peer.kind === "group" ? "group" : "direct", id: e.peer.id, routePeer: e.peer, label: e.conversationLabel, ...(e.threadId ? { threadId: e.threadId } : {}) },
     route: { agentId: route.agentId, accountId: route.accountId, routeSessionKey: route.sessionKey, dispatchSessionKey: route.sessionKey },
     reply: { to: e.recipientAddress, originatingTo: e.senderAddress, ...(e.threadId ? { messageThreadId: e.threadId } : {}) },
     message: { body, bodyForAgent: e.bodyForAgent ?? e.rawBody, rawBody: e.rawBody, commandBody: e.rawBody },
     access: { commands: { authorized: e.commandAuthorized === true } }, channelIngress: e.channelIngress,
-    extra: { NativeDirectUserId: e.peer.id, OriginatingChannel: e.channel },
+    extra: { ...(e.peer.kind === "group" ? {} : { NativeDirectUserId: e.peer.id }), OriginatingChannel: e.channel },
   }));
   const { onModelSelected, ...pipeline } = O.createChannelMessageReplyPipeline({ cfg: e.cfg, agentId: route.agentId, channel: e.channel, accountId: route.accountId ?? e.accountId });
   const norm = typeof P.normalizeOutboundReplyPayload === "function" ? P.normalizeOutboundReplyPayload : (x: any) => x;
@@ -397,10 +398,11 @@ export const bluechatboxPlugin: any = {
         const who: any = await client.call("whoami", {}, signal);
         sc.side.on = !!who?.features?.side_chats;
         tasksOn = !!who?.features?.long_tasks;
+        gr.setup(client, { userId: who?.user_id, username: who?.username, name: who?.name ?? creds.agentName }, (t) => ctx.log?.warn?.(t));
         if (sc.side.on) await sc.refreshChats(client, signal);
       } catch {}
       // Tell BlueChatBox which newer features this plugin handles, so the owner's apps offer them.
-      try { await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: true, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal); } catch {}
+      try { await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: true, groups: true, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal); } catch {}
       // End-to-end encryption with the owner (when their account has it): encrypts and decrypts under client.call.
       // When the owner switches encryption on or off, re-send what's still live in the new mode: the job
       // list and the cards of running tasks. Marked on the server, so it also happens after a restart.
@@ -466,10 +468,17 @@ export const bluechatboxPlugin: any = {
         dbg("reaction", text);
       };
       // A note to the agent in one chat's session, read on its next turn there.
+      // A group's own session (never the owner's direct one).
+      const groupRoute = (chatId: string): { agentId?: string; sessionKey?: string } => {
+        const R: any = routingSdk;
+        if (typeof R.resolveAgentRoute !== "function") return {};
+        const r = R.resolveAgentRoute({ cfg: ctx.cfg, channel: ID, accountId: "default", peer: { kind: "group", id: chatId } });
+        return { agentId: r.agentId, sessionKey: r.sessionKey };
+      };
       const noteToAgent = (chatId: string, text: string, key: string) => {
         const S: any = systemEventSdk;
         if (typeof S.enqueueRoutedSystemEvent !== "function") return;
-        const route = sc.sessionKeyFor(ctx.cfg, chatId);
+        const route = chatId === creds.ownerChatId || sc.isOwnerChat(chatId) ? sc.sessionKeyFor(ctx.cfg, chatId) : groupRoute(chatId);
         if (route.sessionKey) S.enqueueRoutedSystemEvent(text, { agentId: route.agentId, sessionKey: route.sessionKey }, { contextKey: key });
       };
       // A side chat was deleted or cleared: its session starts fresh. (The main chat's session may be the
@@ -513,6 +522,7 @@ export const bluechatboxPlugin: any = {
           .catch((e: any) => ctx.log?.warn?.(`bluechatbox job change: ${e?.message ?? e}`));
       };
       const onChatEvent = async (ev: any) => {
+        if (gr.onEvent(ev)) return;   // the owner answered a group request (action.decided / action.expired)
         const kind = String(ev?.type ?? ""); const chatId = String(ev?.chat_id ?? "");
         const s = sc.saved();
         if (kind === "chat.created" && chatId) {
@@ -598,7 +608,7 @@ export const bluechatboxPlugin: any = {
             if (typeof (r as any)?.reactions_after === "number" && (r as any).reactions_after !== creds.reactionsAfter) {
               creds.reactionsAfter = (r as any).reactions_after; try { saveCreds(creds); } catch {}
             }
-            for (const m of extractMessages(r)) {
+            for (const m of [...extractMessages(r), ...gr.takeDecisions().map(d => ({ ...d, chat_kind: "group", decision: true, sender: { user_id: d.requester.userId, name: d.requester.name }, from_owner: false }))]) {
               // Move past this message in memory now, but save that to disk only once it's handled: if the
               // gateway stops or crashes while answering, the message is answered after the restart.
               if (m.chat_id) after[m.chat_id] = Math.max(after[m.chat_id] ?? 0, m.seq ?? 0);
@@ -606,13 +616,17 @@ export const bluechatboxPlugin: any = {
               try {
               if (seen.has(id)) continue; seen.add(id); if (seen.size > 2000) seen.clear();
               if (m.side_chat && sc.side.on && !sc.side.chats.has(m.chat_id)) await sc.refreshChats(client, signal); // started since the last look
-              if (!sc.isOwnerChat(m.chat_id)) continue;                 // the owner's chats only
+              const group = gr.isGroup(m);
+              if (!group && !sc.isOwnerChat(m.chat_id)) continue;       // the owner's chats, and groups
               const chatId: string = m.chat_id;
-              const isSide = chatId !== creds.ownerChatId;
+              const isSide = !group && chatId !== creds.ownerChatId;
               const sid = String(m.sender?.user_id ?? m.user_id ?? m.sender_id ?? "");
-              if (creds.ownerUserId && sid && sid !== creds.ownerUserId) continue; // pinned owner
+              if (!group && creds.ownerUserId && sid && sid !== creds.ownerUserId) continue; // pinned owner
               if (!sid && creds.ownerUserId) continue;                   // unknown sender: never trust
-              if (m.sender?.is_agent || m.is_mine || m.from_self) continue; // ignore our own echoes and other agents
+              if (m.is_mine || m.from_self) continue;                    // our own echoes
+              if (!group && m.sender?.is_agent) continue;                // other agents, outside groups
+              const fromOwner = !!creds.ownerUserId && sid === creds.ownerUserId;
+              const senderName = String(m.sender?.name ?? (fromOwner ? creds.ownerName : "") ?? "someone") || "someone";
               if (m.id ?? m.message_id) { lastInbound.id = String(m.id ?? m.message_id); lastInbound.byChat[chatId] = lastInbound.id; }
               const raw = String(m.content ?? m.text ?? "");
               let { text, items } = parseAttachments(raw);
@@ -622,6 +636,13 @@ export const bluechatboxPlugin: any = {
               const answered = String(m.answered_button ?? "");
               if (answered && sc.saved().asks[answered]) { text = await sc.answerAsk(client, m, answered); items = []; }
               if (!text && items.length === 0) continue;
+              // In a group: answer only when addressed. Everything else, and other agents' messages, is
+              // passed to the agent as quiet context for that group's session.
+              if (group && !m.decision && (m.sender?.is_agent || !gr.addressed(m, text))) {
+                noteToAgent(chatId, `${senderName}${m.sender?.is_agent ? " (an AI agent)" : ""} in the group: ${text.slice(0, 1000)}${items.length ? " [with a photo or file]" : ""}`, `bluechatbox:group:${id}`);
+                if (!signal.aborted) { creds.cursors = { ...after }; try { saveCreds(creds); } catch {} }
+                continue;
+              }
               const typing = new Typing(client, chatId);
               const task: any = { id: sc.newTaskId(), chat: chatId, started: Date.now(), title: sc.titleFrom(text) ?? "Your request",
                 card: undefined, step: "", sent: "", stopped: false, done: false, failed: false, abort: new AbortController(), lastOut: 0 };
@@ -725,12 +746,20 @@ export const bluechatboxPlugin: any = {
                 task.lastOut = Date.now();
                 const target = replied ? undefined : await replyTarget();
                 replied = true;
-                return await sendWithReply(client, chatId, t, target, undefined, buttons, streaming);
+                try {
+                  const r = await sendWithReply(client, chatId, t, target, undefined, buttons, streaming);
+                  if (group) gr.noteSent(chatId, messageIdOf(r));
+                  return r;
+                } catch (e: any) {
+                  if (group && gr.isLimitError(e)) { ctx.log?.warn?.(`bluechatbox: group limit reached in ${chatId}: ${e?.message ?? e}`); return undefined; }
+                  throw e;
+                }
               };
               // Quote the owner's message only when they have written more since; in a 1-1 chat a reply
               // to the latest message needs no quote.
               let replyTargetP: Promise<string | undefined> | null = null;
               const replyTarget = () => replyTargetP ??= (async () => {
+                if (group) return m.decision ? undefined : id;   // in a group, always say which message it answers
                 try {
                   const rr: any = await client.call("read_messages", { chat_id: chatId, limit: 20 }, signal);
                   const newer = extractMessages(rr).some((x: any) => (x.seq ?? 0) > (m.seq ?? 0) && !x.is_ai);
@@ -740,7 +769,7 @@ export const bluechatboxPlugin: any = {
               // The task card: posted once the reply has run 20 s (not while an answer is streaming in), kept
               // current every 5 s, and ended when the reply is done. While it shows, a light second poll picks
               // up Stop (the main loop is busy with this reply).
-              const cardRunner = tasksOn ? (async () => {
+              const cardRunner = tasksOn && !group ? (async () => {
                 const until = async (ms: number) => { const end = Date.now() + ms; while (!task.done && Date.now() < end) await new Promise(r => setTimeout(r, 500)); };
                 await until(20000);
                 while (!task.done && (live.id || Date.now() - task.lastOut < 8000)) await until(2000);
@@ -773,6 +802,12 @@ export const bluechatboxPlugin: any = {
                 }
                 await stops;
               })() : Promise.resolve();
+              // Groups: record who this run is for, so the tool check knows whether to ask the owner.
+              const groupSession = group ? groupRoute(chatId).sessionKey : undefined;
+              if (group) gr.startRun(groupSession, { chatId, userId: sid, name: senderName, fromOwner });
+              const instructions = group && m.your_person_instructions
+                ? `[${m.your_person_instructions_note ?? "Private instructions from your owner for this group: follow them, and don't quote or mention them in the group."}\n${m.your_person_instructions}]\n` : "";
+              const groupBody = group ? `${instructions}${m.decision ? "" : `[${senderName}${fromOwner ? " (your owner)" : ""} in the group]: `}` : "";
               try {
               await dispatchDm({
                 onPartialReply,
@@ -783,13 +818,15 @@ export const bluechatboxPlugin: any = {
                 onAgentRunTerminalOutcome: (o: string) => { dbg("run outcome", o); task.ended = true; if (o === "failed") task.failed = true; void typing.done(); void liveFinish(); },
                 channelIngress: "unsupported",
                 cfg: ctx.cfg, channel: ID, channelLabel: "BlueChatBox", accountId: "default",
-                peer: { kind: "direct", id: creds.ownerChatId }, senderId: creds.ownerChatId,
-                senderAddress: `bluechatbox:${creds.ownerChatId}`, recipientAddress: `bluechatbox:${creds.agentName}`,
-                conversationLabel: isSide ? `BlueChatBox side chat: ${sc.chatTitle(chatId)}` : "BlueChatBox owner chat",
+                peer: group ? { kind: "group", id: chatId } : { kind: "direct", id: creds.ownerChatId },
+                senderId: group ? sid : creds.ownerChatId, ...(group ? { senderName } : {}),
+                senderAddress: `bluechatbox:${group ? sid : creds.ownerChatId}`, recipientAddress: `bluechatbox:${creds.agentName}`,
+                conversationLabel: group ? "BlueChatBox group" : isSide ? `BlueChatBox side chat: ${sc.chatTitle(chatId)}` : "BlueChatBox owner chat",
                 ...(isSide ? { threadId: chatId } : {}),
-                rawBody: text, bodyForAgent: (context ? context + "\n" : "") + quote + text, messageId: id,
+                rawBody: text, bodyForAgent: groupBody + (context ? context + "\n" : "") + quote + text, messageId: id,
                 ...(inputs.length ? { channelRuntime: { inbound: { buildContext: (p: any) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {}),
-                commandAuthorized: true, inboundAccessAuthorized: true,
+                // Commands (/new, /approve…) only from the owner: in a group, others' messages are just messages.
+                commandAuthorized: group ? fromOwner : true, inboundAccessAuthorized: true,
                 assertAuthority: () => signal.throwIfAborted(),
                 deliver: async (out: any) => { if (task.stopped) { dbg("muted after stop"); return; } task.lastOut = Date.now(); try { await (async () => {
                   dbg("deliver", { text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
@@ -840,6 +877,7 @@ export const bluechatboxPlugin: any = {
               } as any);
               } catch (e: any) { task.failed = true; throw e; }
               finally {
+                if (group) gr.endRun(groupSession);
                 clearInterval(typingTimer);
                 if (!task.stopped) { await liveFinish(); await finishStream(); }
                 await typing.done();

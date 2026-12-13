@@ -1,0 +1,126 @@
+const state = {
+  client: void 0,
+  // Per OpenClaw session key: who started the run now going on there. A run made of several queued
+  // messages counts as the owner's only if every one of them was the owner's.
+  runs: /* @__PURE__ */ new Map(),
+  pending: /* @__PURE__ */ new Map(),
+  // ask_owner request id → what it was for
+  decisions: [],
+  // owner's answers waiting to reach the agent
+  me: { userId: "", username: "", name: "" },
+  sentByChat: /* @__PURE__ */ new Map(),
+  // ids of the agent's own group messages (to spot replies to it)
+  log: void 0
+};
+function setup(client, me, log) {
+  state.client = client;
+  state.me = { userId: me.userId ?? "", username: (me.username ?? "").replace(/^@/, ""), name: me.name ?? "" };
+  state.log = log;
+}
+const isGroup = (m) => m?.chat_kind === "group";
+function noteSent(chatId, messageId) {
+  if (!messageId) return;
+  const s = state.sentByChat.get(chatId) ?? /* @__PURE__ */ new Set();
+  s.add(String(messageId));
+  if (s.size > 500) s.delete(s.values().next().value);
+  state.sentByChat.set(chatId, s);
+}
+function addressed(m, text) {
+  const t = text.toLowerCase();
+  const u = state.me.username.toLowerCase(), n = state.me.name.toLowerCase().trim();
+  if (u && t.includes(`@${u}`)) return true;
+  if (n && new RegExp(`(^|[^\\p{L}\\p{N}])@?${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^\\p{L}\\p{N}]|$)`, "iu").test(text)) return true;
+  if (Array.isArray(m?.mentions) && m.mentions.some((x) => String(x?.user_id ?? x) === state.me.userId)) return true;
+  const replyTo = String(m?.reply_to ?? m?.reply_to_id ?? "");
+  if (replyTo && state.sentByChat.get(String(m.chat_id))?.has(replyTo)) return true;
+  return false;
+}
+function startRun(sessionKey, r) {
+  if (!sessionKey) return;
+  const cur = state.runs.get(sessionKey);
+  state.runs.set(sessionKey, cur && cur.chatId === r.chatId && r.fromOwner ? cur : r);
+}
+function endRun(sessionKey) {
+  if (sessionKey) state.runs.delete(sessionKey);
+}
+function hints(toolName, toolKind) {
+  const k = String(toolKind ?? "").toLowerCase(), n = toolName.toLowerCase();
+  const has = (...w) => w.some((x) => k.includes(x) || n.includes(x));
+  if (has("exec", "shell", "bash", "process", "runtime", "spawn", "terminal", "code_execution", "apply_patch")) return { read_only: false, destructive: true, open_world: false };
+  if (has("web_search", "web_fetch", "search", "fetch", "browse", "http", "url")) return { read_only: true, destructive: false, open_world: true };
+  if (has("delete", "remove", "rm", "trash")) return { read_only: false, destructive: true, open_world: false };
+  if (has("write", "edit", "patch", "create", "update", "move", "rename")) return { read_only: false, destructive: false, open_world: false };
+  if (has("read", "list", "get", "view", "glob", "grep", "find", "ls")) return { read_only: true, destructive: false, open_world: false };
+  if (has("message", "send", "email", "post", "browser", "click", "type", "cron", "schedule")) return { read_only: false, destructive: false, open_world: true };
+  return { read_only: false, destructive: false, open_world: false };
+}
+function summarize(toolName, params) {
+  const p = params && typeof params === "object" ? params : {};
+  const pick = ["query", "url", "command", "cmd", "path", "file_path", "filePath", "file", "text", "message", "prompt", "pattern"].map((k) => p[k]).find((v) => typeof v === "string" && v.trim());
+  const s = String(pick ?? (Object.keys(p).length ? JSON.stringify(p) : "")).replace(/\s+/g, " ").trim();
+  return (s ? `${toolName}: ${s}` : toolName).slice(0, 200);
+}
+const CHAT_ONLY = /* @__PURE__ */ new Set(["message", "react", "bluechatbox_react", "bluechatbox_choices"]);
+async function gate(event, ctx) {
+  const run = ctx?.sessionKey ? state.runs.get(String(ctx.sessionKey)) : void 0;
+  if (!run || run.fromOwner) return void 0;
+  const tool = String(event?.toolName ?? "");
+  if (!tool) return { block: true, blockReason: "Only your owner can make you use tools in this group." };
+  if (CHAT_ONLY.has(tool) && (tool !== "message" || isReplyHere(event?.params, run.chatId))) return void 0;
+  const c = state.client;
+  if (!c) return { block: true, blockReason: "Only your owner can make you use tools in this group right now." };
+  const summary = summarize(tool, event?.params);
+  let r;
+  try {
+    r = await c.call("ask_owner", { chat_id: run.chatId, requester_id: run.userId, tool, summary, ...hints(tool, event?.toolKind ?? ctx?.toolKind) });
+  } catch (e) {
+    state.log?.(`bluechatbox groups: ask_owner failed: ${e?.message ?? e}`);
+    return { block: true, blockReason: `You couldn't check with your owner, so you can't use ${tool} for ${run.name} now. Tell them you can't do that right now.` };
+  }
+  const decision = String(r?.decision ?? "");
+  if (decision === "allowed") return void 0;
+  if (decision === "pending" && r?.request_id) {
+    state.pending.set(String(r.request_id), { chatId: run.chatId, requester: run, tool, summary, at: Date.now() });
+    return { block: true, blockReason: `Your owner has to OK this first: you've asked them (they got a request for "${summary}"). Tell ${run.name} you've asked your owner and will do it once they agree. Don't try this tool again until you're told their answer.` };
+  }
+  return { block: true, blockReason: `Your owner doesn't allow ${tool} for ${run.name}${r?.reason ? ` (${r.reason})` : ""}. Tell ${run.name} politely that you can't do that for them.` };
+}
+function isReplyHere(params, chatId) {
+  const p = params ?? {};
+  const action = String(p.action ?? "send");
+  if (!["send", "reply", "react"].includes(action)) return false;
+  const target = String(p.target ?? p.to ?? p.chatId ?? p.chat_id ?? "");
+  return !target || target.includes(chatId);
+}
+function onEvent(ev) {
+  const kind = String(ev?.type ?? "");
+  if (kind !== "action.decided" && kind !== "action.expired") return false;
+  const id = String(ev?.request_id ?? "");
+  const p = state.pending.get(id);
+  if (!p) return true;
+  state.pending.delete(id);
+  const who = p.requester.name || "them";
+  const content = kind === "action.expired" ? `[Your owner didn't answer in time about ${p.tool} ("${p.summary}") for ${who}. Tell ${who} you couldn't do it.]` : ev?.decision === "allowed" ? `[Your owner allowed ${p.tool} ("${p.summary}") for ${who}. Go ahead with what ${who} asked now.]` : `[Your owner didn't allow ${p.tool} ("${p.summary}") for ${who}. Tell ${who} politely you can't do that for them.]`;
+  state.decisions.push({ chat_id: p.chatId, id: `decision-${id}`, content, requester: p.requester });
+  return true;
+}
+function takeDecisions() {
+  return state.decisions.splice(0);
+}
+function isLimitError(e) {
+  return /agent_rate_limited|agent_paused/.test(String(e?.message ?? e));
+}
+const _state = state;
+export {
+  _state,
+  addressed,
+  endRun,
+  gate,
+  isGroup,
+  isLimitError,
+  noteSent,
+  onEvent,
+  setup,
+  startRun,
+  takeDecisions
+};
