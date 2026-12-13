@@ -595,7 +595,8 @@ export const bluechatboxPlugin: any = {
             const r = await client.call("wait_for_messages", {
               after_seq_by_chat: after, timeout_seconds: 25, include_reactions: true,
               ...(typeof creds.reactionsAfter === "number" ? { reactions_after: creds.reactionsAfter } : {}),
-              ...(sc.side.on ? { include_chat_events: true, ...(typeof sc.saved().eventsAfter === "number" ? { chat_events_after: sc.saved().eventsAfter } : {}) } : {}),
+              // Chat events: side chats, and the owner's answers to requests made in groups (action.decided).
+              include_chat_events: true, ...(typeof sc.saved().eventsAfter === "number" ? { chat_events_after: sc.saved().eventsAfter } : {}),
             }, signal);
             backoff = 1000;
             if (Array.isArray((r as any)?.e2e_resync) && (r as any).e2e_resync.length) void resync((r as any).e2e_resync);

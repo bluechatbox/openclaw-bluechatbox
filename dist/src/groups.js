@@ -1,3 +1,26 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+const pendingFile = () => path.join(process.env.OPENCLAW_STATE_DIR ?? path.join(os.homedir(), ".openclaw"), "bluechatbox", "group-requests.json");
+const PENDING_MAX_AGE = 3 * 36e5;
+function loadPending() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(pendingFile(), "utf8"));
+    for (const [id, p] of Object.entries(raw)) if (p && Date.now() - (p.at ?? 0) < PENDING_MAX_AGE) state.pending.set(id, p);
+  } catch {
+  }
+}
+function savePending() {
+  try {
+    const p = pendingFile();
+    fs.mkdirSync(path.dirname(p), { recursive: true, mode: 448 });
+    const tmp = `${p}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(state.pending)), { mode: 384 });
+    fs.renameSync(tmp, p);
+  } catch (e) {
+    state.log?.(`bluechatbox groups: couldn't save waiting requests: ${e?.message ?? e}`);
+  }
+}
 const state = {
   client: void 0,
   // Per OpenClaw session key: who started the run now going on there. A run made of several queued
@@ -16,6 +39,7 @@ function setup(client, me, log) {
   state.client = client;
   state.me = { userId: me.userId ?? "", username: (me.username ?? "").replace(/^@/, ""), name: me.name ?? "" };
   state.log = log;
+  loadPending();
 }
 const isGroup = (m) => m?.chat_kind === "group";
 function noteSent(chatId, messageId) {
@@ -83,6 +107,7 @@ async function gate(event, ctx) {
   if (decision === "allowed") return void 0;
   if (decision === "pending" && r?.request_id) {
     state.pending.set(String(r.request_id), { chatId: run.chatId, requester: run, tool, summary, at: Date.now() });
+    savePending();
     return { block: true, blockReason: `Your owner has to OK this first: you've asked them (they got a request for "${summary}"). Tell ${run.name} you've asked your owner and will do it once they agree. Don't try this tool again until you're told their answer.` };
   }
   return { block: true, blockReason: `Your owner doesn't allow ${tool} for ${run.name}${r?.reason ? ` (${r.reason})` : ""}. Tell ${run.name} politely that you can't do that for them.` };
@@ -101,8 +126,9 @@ function onEvent(ev) {
   const p = state.pending.get(id);
   if (!p) return true;
   state.pending.delete(id);
+  savePending();
   const who = p.requester.name || "them";
-  const content = kind === "action.expired" ? `[Your owner didn't answer in time about ${p.tool} ("${p.summary}") for ${who}. Tell ${who} you couldn't do it.]` : ev?.decision === "allowed" ? `[Your owner allowed ${p.tool} ("${p.summary}") for ${who}. Go ahead with what ${who} asked now.]` : `[Your owner didn't allow ${p.tool} ("${p.summary}") for ${who}. Tell ${who} politely you can't do that for them.]`;
+  const content = kind === "action.expired" ? `[Your owner didn't get to your request about ${p.tool} ("${p.summary}") for ${who} in time, so it ran out. Tell ${who} your owner didn't get to it, so you couldn't do it.]` : ev?.decision === "allowed" ? `[Your owner allowed ${p.tool} ("${p.summary}") for ${who}. Go ahead with what ${who} asked now.]` : `[Your owner didn't allow ${p.tool} ("${p.summary}") for ${who}. Tell ${who} politely you can't do that for them.]`;
   state.decisions.push({ chat_id: p.chatId, id: `decision-${id}`, content, requester: p.requester });
   return true;
 }

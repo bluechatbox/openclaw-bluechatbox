@@ -1,6 +1,9 @@
 // Offline test of src/groups.ts: who a group run is for, the tool check (ask_owner) and the owner's answers.
 // Run after `npm run build`: node test/groups-sim.mjs
 import path from "node:path";
+import fs from "node:fs";
+import os from "node:os";
+process.env.OPENCLAW_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "bcb-groups-sim-"));
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const gr = await import(path.join(root, "dist/src/groups.js"));
 let ok = 0;
@@ -61,8 +64,20 @@ check(gr.onEvent({ type: "action.expired", request_id: "req-2" }), "action.expir
 check(!gr.onEvent({ type: "chat.created" }), "other events are left alone");
 const d = gr.takeDecisions();
 check(d.length === 2 && d[0].chat_id === GROUP && /allowed web_search/.test(d[0].content) && d[0].requester.userId === BOB, "allowed: the agent is told to go ahead, as Bob's request");
-check(/didn't answer in time/.test(d[1].content), "expired: the agent is told it ran out");
+check(/didn't get to/.test(d[1].content), "expired: the agent is told to say the owner didn't get to it");
 check(gr.takeDecisions().length === 0, "each answer is passed once");
 check(gr.isLimitError(new Error("send_message: agent_rate_limited")) && !gr.isLimitError(new Error("other")), "limit errors are recognised");
+
+// Waiting requests survive a restart: saved to disk, loaded again by setup.
+answer = { decision: "pending", request_id: "req-9" };
+gr.startRun(KEY, { chatId: GROUP, userId: BOB, name: "Bob", fromOwner: false });
+await gr.gate({ toolName: "web_search", params: { query: "tahoe" } }, { sessionKey: KEY });
+gr.endRun(KEY);
+const file = path.join(process.env.OPENCLAW_STATE_DIR, "bluechatbox", "group-requests.json");
+check(JSON.parse(fs.readFileSync(file, "utf8"))["req-9"]?.chatId === GROUP, "a waiting request is saved to disk");
+gr._state.pending.clear();                       // as after a gateway restart
+gr.setup(client, { userId: "u-agent", username: "openclaw_test", name: "OpenClaw Test" });
+check(gr.onEvent({ type: "action.decided", request_id: "req-9", decision: "declined" }) && /didn't allow web_search/.test(gr.takeDecisions()[0]?.content ?? ""), "after a restart the owner's answer still reaches the agent");
+check(!JSON.parse(fs.readFileSync(file, "utf8"))["req-9"], "and it's removed from disk once answered");
 
 console.log(`\nAll ${ok} checks passed.`);
