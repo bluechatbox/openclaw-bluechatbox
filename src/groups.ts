@@ -201,8 +201,14 @@ const NOT_AN_ACTION = new Set(["tool_search"]);
 /** OpenClaw's before_tool_call hook. Returns a block for a non-owner group turn the owner hasn't allowed. */
 export async function gate(event: any, ctx: any): Promise<{ block: true; blockReason: string } | undefined> {
   const run = ctx?.sessionKey ? state.runs.get(String(ctx.sessionKey)) : undefined;
-  if (!run) return undefined;                                       // not a BlueChatBox group turn
   const tool = String(event?.toolName ?? "");
+  if (!run) {
+    // A group session with no message behind it (a scheduled job, a follow-up OpenClaw starts on its own):
+    // nobody's request to check, so only talking in that group goes through.
+    const g = groupChatOf(ctx?.sessionKey);
+    if (!g || NOT_AN_ACTION.has(tool) || isTalk(tool, event?.params, g)) return undefined;
+    return { block: true, blockReason: `In this group you only use ${tool || "tools"} when someone asks you in a message there. Ask your owner first if you think it's needed.` };
+  }
   if (run.fromOwner) {
     if (!run.tainted || NOT_AN_ACTION.has(tool) || isTalk(tool, event?.params, run.chatId)) return undefined;
     state.awaitingOwner.add(run.chatId);

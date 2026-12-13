@@ -144,4 +144,9 @@ gr.startRun(K2, { chatId: G2, userId: OWNER, name: "Tony", fromOwner: true });
 check((await gr.gate({ toolName: "exec", params: { command: "ls" } }, { sessionKey: K2 }))?.block, "someone else's addressed turn in between also counts");
 gr.endRun(K2);
 
+// A group session with no message behind it (cron, follow-up): only talking goes through.
+check((await gr.gate({ toolName: "exec", params: { command: "ls" } }, { sessionKey: "agent:main:bluechatbox:group:g-3" }))?.block, "a tool in a group session with no request behind it is blocked");
+check(await gr.gate({ toolName: "message", params: { action: "send", message: "reminder!" } }, { sessionKey: "agent:main:bluechatbox:group:g-3" }) === undefined, "but it can still post in that group");
+check(await gr.gate({ toolName: "exec", params: { command: "ls" } }, { sessionKey: "agent:main:main" }) === undefined, "the owner's own sessions are untouched");
+
 console.log(`\nAll ${ok} checks passed.`);

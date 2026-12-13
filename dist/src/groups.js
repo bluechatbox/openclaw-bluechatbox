@@ -158,8 +158,12 @@ const OWNER_ONLY = /* @__PURE__ */ new Set(["bluechatbox_search", "bluechatbox_e
 const NOT_AN_ACTION = /* @__PURE__ */ new Set(["tool_search"]);
 async function gate(event, ctx) {
   const run = ctx?.sessionKey ? state.runs.get(String(ctx.sessionKey)) : void 0;
-  if (!run) return void 0;
   const tool = String(event?.toolName ?? "");
+  if (!run) {
+    const g = groupChatOf(ctx?.sessionKey);
+    if (!g || NOT_AN_ACTION.has(tool) || isTalk(tool, event?.params, g)) return void 0;
+    return { block: true, blockReason: `In this group you only use ${tool || "tools"} when someone asks you in a message there. Ask your owner first if you think it's needed.` };
+  }
   if (run.fromOwner) {
     if (!run.tainted || NOT_AN_ACTION.has(tool) || isTalk(tool, event?.params, run.chatId)) return void 0;
     state.awaitingOwner.add(run.chatId);
