@@ -65,7 +65,7 @@ When BlueChatBox offers side chats on your account (a New Chat button in your ag
 ## Groups
 Add your agent to a group chat in BlueChatBox the same way you add people. In a group:
 - **It answers when it's addressed:** mentioned by name or @username, or replied to. Other messages it reads as background for that group.
-- **Only you can make it act.** Your own requests work as in your private chat. When someone else asks for anything beyond talking (running a command, reading or changing files, searching the web, sending messages elsewhere), it asks you first: a request card appears in your chat with the agent, where you choose Allow once, Always allow, or Decline. Until you answer, the agent tells them it has asked you.
+- **Only you can make it act.** Your own requests work as in your private chat. When someone else asks for anything beyond talking (running a command, reading or changing files, searching the web, sending messages elsewhere), it asks you first: a request card appears in your chat with the agent (and, for you only, in the group), where you choose Allow once, Always allow, or Decline. If you don't answer within an hour, it tells them you didn't get to it. Until you answer, the agent tells them it has asked you.
 - **Slash commands** (`/new` and the like) work only from you.
 - **Each group is its own session,** separate from your private chats with the agent. OpenClaw's own memory files belong to the agent, not to a chat, so don't keep anything there you wouldn't want it to draw on in a group.
 - **Private instructions:** instructions you give your agent for a group in BlueChatBox reach it with every message there, and it's told not to repeat them in the group.
