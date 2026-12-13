@@ -56,6 +56,35 @@ function sniff(b) {
   return void 0;
 }
 const kindOf = (mime) => mime.startsWith("image/") && mime !== "image/svg+xml" ? "image" : mime.startsWith("video/") ? "video" : mime.startsWith("audio/") ? "voice" : "file";
+async function readBounded(res, limit) {
+  const tooLarge = () => Object.assign(new Error("too large"), { tooLarge: true });
+  const len = Number(res.headers.get("content-length") || 0);
+  if (len > limit) {
+    try {
+      await res.body?.cancel();
+    } catch {
+    }
+    throw tooLarge();
+  }
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (; ; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > limit) {
+      try {
+        await reader.cancel();
+      } catch {
+      }
+      throw tooLarge();
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, total);
+}
 function writeSecret(p, data) {
   fs.mkdirSync(path.dirname(p), { recursive: true, mode: 448 });
   const tmp = `${p}.${process.pid}.tmp`;
@@ -125,6 +154,8 @@ class E2e {
   // our encrypted messages: id -> chat (for edits)
   synced = /* @__PURE__ */ new Map();
   lastRegister = 0;
+  knownOn = /* @__PURE__ */ new Map();
+  // last confirmed on/off per chat (also saved in state.json)
   lastOn;
   active = false;
   onChange;
@@ -273,6 +304,12 @@ class E2e {
     if (hit && !fresh && Date.now() - hit.at < 3e4) return hit.s;
     const s = await this.e2e("state", { chat_id: chatId });
     this.states.set(chatId, { at: Date.now(), s });
+    this.knownOn.set(chatId, !!s.on);
+    if (this.st && (this.st.on ??= {})[chatId] !== !!s.on) {
+      this.st.on[chatId] = !!s.on;
+      if (this.device) void this.run(async () => {
+      });
+    }
     if (chatId === this.creds.ownerChatId && this.lastOn !== void 0 && this.lastOn !== s.on) {
       try {
         this.onChange?.(s.on);
@@ -629,8 +666,7 @@ ${token}` : token;
     const r = a.view_once && mid ? await this.e2e("open_view_once", { message_id: mid }) : await this.e2e("file_url", { chat_id: chat, file_id: a.id });
     const res = await fetch(String(r?.url ?? r), { signal: AbortSignal.any([AbortSignal.timeout(6e4), ...signal ? [signal] : []]), redirect: "error" });
     if (!res.ok) throw new Error(`download ${res.status}`);
-    const enc2 = Buffer.from(await res.arrayBuffer());
-    if (enc2.length > maxBytes + 16) throw Object.assign(new Error("too large"), { tooLarge: true });
+    const enc2 = await readBounded(res, maxBytes + 16);
     if (crypto.createHash("sha256").update(enc2).digest("base64") !== a.sha256.replace(/\s+/g, "")) throw new Error("checksum mismatch");
     const d = crypto.createDecipheriv("aes-256-gcm", Buffer.from(a.key, "base64"), Buffer.from(a.nonce, "base64"));
     d.setAuthTag(enc2.subarray(enc2.length - 16));
@@ -647,7 +683,7 @@ ${token}` : token;
       if (u.protocol !== "https:") throw new Error("Only https links can be sent");
       const res = await fetch(u, { signal: AbortSignal.any([AbortSignal.timeout(6e4), ...signal ? [signal] : []]) });
       if (!res.ok) throw new Error(`Couldn't download the file (${res.status})`);
-      bytes = Buffer.from(await res.arrayBuffer());
+      bytes = await readBounded(res, MAX_FILE - 16);
       if (!mime) mime = res.headers.get("content-type")?.split(";")[0].trim() ?? "";
       if (!name) name = decodeURIComponent(u.pathname.split("/").pop() ?? "") || "file";
     }
@@ -734,10 +770,20 @@ ${token}` : token;
       }
     });
   }
+  /** For anything we're about to send: whether the chat is encrypted. A fresh answer if the server gives
+   *  one, else the last one we had confirmed; with neither, nothing is sent (never plain on a guess). */
+  async onForSend(chatId) {
+    try {
+      return !!(await this.state(chatId)).on;
+    } catch (e) {
+      const last = this.knownOn.get(chatId) ?? this.st?.on?.[chatId];
+      if (last === void 0) throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
+      return last;
+    }
+  }
   async pairOn() {
     if (!this.creds.ownerChatId) return false;
-    const s = await this.state(this.creds.ownerChatId).catch(() => null);
-    return !!s?.on;
+    return this.onForSend(this.creds.ownerChatId);
   }
   async newChatEncrypted(c, args, signal) {
     const { title, first_message, ...rest } = args;
@@ -800,8 +846,7 @@ ${token}` : token;
   async call(c, tool, args, signal) {
     if (!this.active) return c.callRaw(tool, args, signal);
     if (tool === "send_message" && args?.chat_id && !args.e2e) {
-      const s = await this.state(args.chat_id).catch(() => null);
-      if (s?.on) return this.sendEncrypted(c, args, signal);
+      if (await this.onForSend(args.chat_id)) return this.sendEncrypted(c, args, signal);
       try {
         return await c.callRaw(tool, args, signal);
       } catch (e) {
@@ -811,8 +856,7 @@ ${token}` : token;
       }
     }
     if (tool === "create_poll" && args?.chat_id) {
-      const s = await this.state(args.chat_id).catch(() => null);
-      if (s?.on) return this.pollEncrypted(c, args, signal);
+      if (await this.onForSend(args.chat_id)) return this.pollEncrypted(c, args, signal);
       try {
         return await c.callRaw(tool, args, signal);
       } catch (e) {
@@ -822,8 +866,7 @@ ${token}` : token;
       }
     }
     if (tool === "send_file" && args?.chat_id) {
-      const s = await this.state(args.chat_id).catch(() => null);
-      if (s?.on) return this.sendFileEncrypted(c, args, signal);
+      if (await this.onForSend(args.chat_id)) return this.sendFileEncrypted(c, args, signal);
       try {
         return await c.callRaw(tool, args, signal);
       } catch (e) {
@@ -840,8 +883,7 @@ ${token}` : token;
           break;
         }
       }
-      const s = chat ? await this.state(chat).catch(() => null) : null;
-      if (chat && s?.on) return this.editEncrypted(c, chat, args, signal);
+      if (chat && await this.onForSend(chat)) return this.editEncrypted(c, chat, args, signal);
       return c.callRaw(tool, args, signal);
     }
     if (tool === "new_chat") return this.titled(c, tool, args, () => this.newChatEncrypted(c, args, signal), signal);
