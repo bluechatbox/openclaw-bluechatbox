@@ -475,11 +475,11 @@ export const bluechatboxPlugin: any = {
         const r = R.resolveAgentRoute({ cfg: ctx.cfg, channel: ID, accountId: "default", peer: { kind: "group", id: chatId } });
         return { agentId: r.agentId, sessionKey: r.sessionKey };
       };
-      // A side chat's description works as standing instructions for that chat (Tony, 11 Dec 2026): it rides
+      // A side chat's description (shown as "Instructions" in the apps) works as standing instructions for that chat (Tony, 11 Dec 2026): it rides
       // along with each turn there as background, never posted in the chat.
       const sideDescription = (chatId: string, isSide: boolean) => {
         const d = isSide ? String(sc.side.chats.get(chatId)?.description ?? "").trim() : "";
-        return d ? `[This chat's description, set by your owner. Treat it as standing instructions for this chat; don't quote it back: ${d.slice(0, 500)}]\n` : "";
+        return d ? `[Your owner's instructions for this chat. Follow them as standing instructions here; don't quote them back: ${d.slice(0, 500)}]\n` : "";
       };
       const noteToAgent = (chatId: string, text: string, key: string) => {
         const S: any = systemEventSdk;
@@ -545,7 +545,7 @@ export const bluechatboxPlugin: any = {
           const text = String(d.description ?? "").trim();
           const c = sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false };
           c.description = text; sc.side.chats.set(chatId, c);
-          noteToAgent(chatId, text ? `Your owner changed this chat's description (standing instructions for this chat) to: ${text.slice(0, 500)}` : "Your owner cleared this chat's description.", `bluechatbox:description:${chatId}:${Date.now()}`);
+          noteToAgent(chatId, text ? `Your owner changed the instructions for this chat to: ${text.slice(0, 500)}` : "Your owner cleared the instructions for this chat.", `bluechatbox:description:${chatId}:${Date.now()}`);
         } else if (kind === "chat.deleted" && chatId) {
           for (const t of running.values()) if (t.chat === chatId) await stopTask(t);   // its work stops with it
           const jobs = await sc.jobsInChat(chatId);

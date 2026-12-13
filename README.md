@@ -58,7 +58,7 @@ When a reply takes a while (searching, reading pages, running tools), a task car
 When BlueChatBox offers side chats on your account (a New Chat button in your agent's chat), you can have several chats with your agent, one per topic. Each side chat is its own OpenClaw session.
 - Start one from the chat header, or long-press a message and choose "Continue in new chat": your agent gets that message as the new chat's context.
 - A new chat you start is named after your first message; renaming it yourself keeps your name.
-- A side chat's description works as standing instructions for your agent in that chat ("Japan trip, budget $3k", "Reply in Spanish here"). It gets it with every message there, and hears once when you change it.
+- A side chat's Instructions are standing instructions for your agent in that chat ("Japan trip, budget $3k", "Reply in Spanish here"). It gets them with every message there, and hears once when you change them.
 - Your agent can suggest a new chat for a big topic (the `bluechatbox_new_chat` tool). By default you get Move / Stay here buttons first; Chat Info lets you allow it or turn it off.
 - Scheduled jobs your agent makes from a BlueChatBox chat show in that chat's Scheduled list. Pause, Resume and Delete there are passed to your agent, which applies them with its cron tool (OpenClaw doesn't let community plugins change cron jobs directly, and a chat's cron tool only reaches the jobs made from that chat).
 - Clearing or deleting a side chat starts its session fresh; deleting one also pauses its jobs.
@@ -75,7 +75,7 @@ Add your agent to a group chat in BlueChatBox the same way you add people. In a 
 ## End-to-end encryption
 When you turn on end-to-end encryption for your agent's chat in BlueChatBox (Chat Info), messages between you and your agent are encrypted on your devices and on the computer running OpenClaw, and only those can decrypt them. The switch is yours in the app; the plugin follows it and can't turn it on or off.
 - **One switch for all your chats with your agent:** turning it on or off applies to the main chat and every side chat, including new ones.
-- **Encrypted:** message text, photos and files, buttons and task cards, polls, location and contact cards, side-chat titles, descriptions and pictures, and the titles of scheduled jobs.
+- **Encrypted:** message text, photos and files, buttons and task cards, polls, location and contact cards, side-chat titles, instructions and pictures, and the titles of scheduled jobs.
 - **Not hidden from the server:** who talks to whom and when, how big messages and files are, and how many options a poll has.
 - **Your agent's AI provider still sees what your agent reads**, as with any channel: encryption protects the chat, not what OpenClaw sends to its model.
 - Encryption uses MLS (RFC 9420) through [mls-rs](https://github.com/awslabs/mls-rs), compiled to WebAssembly in [bluechatbox/bluechatbox-mls](https://github.com/bluechatbox/bluechatbox-mls). The `dist/mls/` folder in the installed plugin is that repository's automated release build; you can check it came from there by running, in the plugin's folder, `gh attestation verify dist/mls/bcb_mls_bg.wasm --repo bluechatbox/bluechatbox-mls`.
