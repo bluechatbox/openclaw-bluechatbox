@@ -844,12 +844,15 @@ ${token}` : token;
    *  one, else the last one we had confirmed; with neither, nothing is sent (never plain on a guess). */
   async onForSend(chatId) {
     try {
-      return !!(await this.state(chatId)).on;
+      return !!(await this.state(chatId, true)).on;
     } catch (e) {
-      const last = this.knownOn.get(chatId) ?? this.st?.on?.[chatId];
-      if (last === void 0) throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
-      return last;
+      if ((this.knownOn.get(chatId) ?? this.st?.on?.[chatId]) === true) return true;
+      throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
     }
+  }
+  /** Drop every remembered on/off (called on each switch event), so the next send asks the server. */
+  forget() {
+    this.states.clear();
   }
   async pairOn() {
     if (!this.creds.ownerChatId) return false;
@@ -920,10 +923,11 @@ ${token}` : token;
     const chat = String(args?.chat_id ?? this.creds.ownerChatId);
     let on;
     try {
-      on = !!(await this.state(chat)).on;
+      on = !!(await this.state(chat, true)).on;
     } catch (e) {
-      on = this.knownOn.get(chat) ?? this.st?.on?.[chat] ?? savedOn(chat);
-      if (on === void 0) throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
+      if ((this.knownOn.get(chat) ?? this.st?.on?.[chat] ?? savedOn(chat)) !== true)
+        throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
+      on = true;
     }
     if (on) throw new Error("This chat is end-to-end encrypted, but encryption isn't ready on this computer yet, so nothing was sent. Try again in a minute.");
     return c.callRaw(tool, args, signal);
@@ -933,7 +937,9 @@ ${token}` : token;
     if (tool === "send_message" && args?.chat_id && !args.e2e) {
       if (await this.onForSend(args.chat_id)) return this.sendEncrypted(c, args, signal);
       try {
-        return await c.callRaw(tool, args, signal);
+        const r = await c.callRaw(tool, args, signal);
+        this.noteChat(String(r?.message?.id ?? r?.message_id ?? r?.id ?? ""), args.chat_id);
+        return r;
       } catch (e) {
         if (!E2e.refused(e)) throw e;
         this.states.delete(args.chat_id);
@@ -968,7 +974,11 @@ ${token}` : token;
           break;
         }
       }
-      if (chat && await this.onForSend(chat)) return this.editEncrypted(c, chat, args, signal);
+      if (!chat) {
+        if (await this.pairOn()) throw new Error("Couldn't tell which chat this message is in while end-to-end encryption is on, so the edit wasn't sent.");
+        return c.callRaw(tool, args, signal);
+      }
+      if (await this.onForSend(chat)) return this.editEncrypted(c, chat, args, signal);
       return c.callRaw(tool, args, signal);
     }
     if (tool === "new_chat") return this.titled(c, tool, args, () => this.newChatEncrypted(c, args, signal), signal);

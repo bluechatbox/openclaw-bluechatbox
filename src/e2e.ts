@@ -745,13 +745,19 @@ export class E2e {
   /** For anything we're about to send: whether the chat is encrypted. A fresh answer if the server gives
    *  one, else the last one we had confirmed; with neither, nothing is sent (never plain on a guess). */
   private async onForSend(chatId: string): Promise<boolean> {
-    try { return !!(await this.state(chatId)).on; }
+    // Always a fresh answer: a cached "off" from a few seconds ago must not let anything go out plain
+    // right after the owner switches encryption on.
+    try { return !!(await this.state(chatId, true)).on; }
     catch (e: any) {
-      const last = this.knownOn.get(chatId) ?? this.st?.on?.[chatId];
-      if (last === undefined) throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
-      return last;   // when it was on, the encrypted send that follows needs the server too, so it fails rather than going out plain
+      // An old "on" leads to the encrypted path, which needs the server too, so it fails rather than going
+      // out plain. An old "off" is never taken as leave to send plain.
+      if ((this.knownOn.get(chatId) ?? this.st?.on?.[chatId]) === true) return true;
+      throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
     }
   }
+
+  /** Drop every remembered on/off (called on each switch event), so the next send asks the server. */
+  forget() { this.states.clear(); }
 
   private async pairOn(): Promise<boolean> {
     if (!this.creds.ownerChatId) return false;
@@ -816,11 +822,12 @@ export class E2e {
   private async notReady(c: BcbClient, tool: string, args: any, signal?: AbortSignal): Promise<any> {
     if (!SENDS.has(tool) || !this.creds.ownerChatId) return c.callRaw(tool, args, signal);
     const chat = String(args?.chat_id ?? this.creds.ownerChatId);   // edits, new side chats and jobs follow the owner's switch
-    let on: boolean | undefined;
-    try { on = !!(await this.state(chat)).on; }
+    let on: boolean;
+    try { on = !!(await this.state(chat, true)).on; }
     catch (e: any) {
-      on = this.knownOn.get(chat) ?? this.st?.on?.[chat] ?? savedOn(chat);
-      if (on === undefined) throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
+      if ((this.knownOn.get(chat) ?? this.st?.on?.[chat] ?? savedOn(chat)) !== true)
+        throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
+      on = true;
     }
     if (on) throw new Error("This chat is end-to-end encrypted, but encryption isn't ready on this computer yet, so nothing was sent. Try again in a minute.");
     return c.callRaw(tool, args, signal);
@@ -830,7 +837,7 @@ export class E2e {
     if (!this.active) return this.notReady(c, tool, args, signal);
     if (tool === "send_message" && args?.chat_id && !args.e2e) {
       if (await this.onForSend(args.chat_id)) return this.sendEncrypted(c, args, signal);
-      try { return await c.callRaw(tool, args, signal); }
+      try { const r = await c.callRaw(tool, args, signal); this.noteChat(String(r?.message?.id ?? r?.message_id ?? r?.id ?? ""), args.chat_id); return r; }
       catch (e) {
         if (!E2e.refused(e)) throw e;               // switched on in the last 30 s
         this.states.delete(args.chat_id);
@@ -859,7 +866,13 @@ export class E2e {
       // Our own encrypted messages, including ones sent before a restart (found in the saved copies).
       let chat = this.sentChat.get(String(args.message_id));
       if (!chat) for (const [k, v] of this.plain) if (k.startsWith(`${args.message_id}:`)) { chat = v.chat_id; break; }
-      if (chat && await this.onForSend(chat)) return this.editEncrypted(c, chat, args, signal);
+      if (!chat) {
+        // Which chat isn't known (a message from before a restart): one switch covers every chat with the
+        // agent, so the owner's answer decides; while it's on, the edit is refused rather than sent plain.
+        if (await this.pairOn()) throw new Error("Couldn't tell which chat this message is in while end-to-end encryption is on, so the edit wasn't sent.");
+        return c.callRaw(tool, args, signal);
+      }
+      if (await this.onForSend(chat)) return this.editEncrypted(c, chat, args, signal);
       return c.callRaw(tool, args, signal);
     }
     if (tool === "new_chat") return this.titled(c, tool, args, () => this.newChatEncrypted(c, args, signal), signal);

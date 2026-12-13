@@ -54,6 +54,7 @@ function api(tool, a) {
     case "file_url": if (srv.viewOnce.has(a.file_id)) throw new Error("view-once"); if (srv.bigUrl) return { url: srv.bigUrl }; return { url: `https://store.test/${a.file_id}` };
   }
   if (tool === "send_message") {
+    if (!a.e2e) (srv.plainSent ??= []).push(String(a.content ?? ""));   // every plain request that reached the server
     if (srv.on && !a.e2e) throw new Error("This chat is end-to-end encrypted…");
     const row = { id: `m${++srv.seq}`, seq: srv.seq, chat_id: a.chat_id, user_id: AGENT, content: a.e2e ? "🔒 Encrypted message" : a.content,
       ...(a.e2e ? { e2e: { v: 2, epoch: a.e2e.epoch, msg: a.e2e.msg } } : {}), ...(a.e2e?.files ? { e2e_files: a.e2e.files } : {}),
@@ -343,6 +344,22 @@ check(ownerRead(srv.rows.at(-1)).text === "reply after race", "the owner reads i
   await client.call("send_message", { chat_id: MAIN, content: "encrypted once ready" });
   check(srv.rows.at(-1).e2e && ownerRead(srv.rows.at(-1)).text === "encrypted once ready", "then sends encrypted");
   ac.abort();
+}
+
+// 4j. Right after the owner switches on (ClawScan on 0.7.3): no cached "off" lets a message go out plain,
+// and an old "off" is never leave to send plain when the server can't be asked.
+{
+  srv.on = false;
+  await client.call("send_message", { chat_id: MAIN, content: "plain while off (4j)" });
+  check(srv.rows.at(-1).content === "plain while off (4j)", "off: plain");
+  srv.on = true;   // the owner switches on; no event has arrived yet
+  await client.call("send_message", { chat_id: MAIN, content: "secret right after on" });
+  check(srv.rows.at(-1).e2e && !srv.plainSent.includes("secret right after on"), "switched on seconds ago: sent encrypted, and no plain request ever reached the server");
+  srv.on = false; await client.call("send_message", { chat_id: MAIN, content: "plain again (4j)" });
+  srv.stateFail = true;
+  let msg = ""; try { await client.call("send_message", { chat_id: MAIN, content: "secret, server silent, last seen off" }); } catch (x) { msg = String(x?.message); }
+  check(/Couldn't check/.test(msg) && !srv.plainSent.includes("secret, server silent, last seen off"), "server silent, last seen off: refused, nothing sent");
+  srv.stateFail = false; srv.on = true;
 }
 
 // 5. Restart: state restored from disk.

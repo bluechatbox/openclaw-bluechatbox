@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.7.3";
+const PLUGIN_VERSION = "0.7.4";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -417,6 +417,7 @@ export const bluechatboxPlugin: any = {
       };
       const resync = async (items?: any[]) => {
         const e = e2eRef;
+        e?.forget();   // a switch happened: the next send asks the server instead of trusting what it had
         if (!e?.active || resyncBusy || signal.aborted) return;
         resyncBusy = true;
         try {

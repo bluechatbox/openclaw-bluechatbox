@@ -13,7 +13,7 @@ import { bluechatboxActions } from "./actions.js";
 import * as sc from "./sidechats.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.7.3";
+const PLUGIN_VERSION = "0.7.4";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -455,6 +455,7 @@ const bluechatboxPlugin = {
       };
       const resync = async (items) => {
         const e = e2eRef;
+        e?.forget();
         if (!e?.active || resyncBusy || signal.aborted) return;
         resyncBusy = true;
         try {
