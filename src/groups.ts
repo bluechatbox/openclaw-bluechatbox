@@ -52,6 +52,8 @@ const state = {
   decisions: [] as Decision[],                  // owner's answers waiting to reach the agent
   me: { userId: "", username: "", name: "" },
   sentByChat: new Map<string, Set<string>>(),   // ids of the agent's own group messages (to spot replies to it)
+  seenByChat: new Map<string, Set<string>>(),   // ids of other people's group messages the agent has had
+  groupSessions: new Map<string, string>(),     // OpenClaw session key → group chat id
   log: undefined as undefined | ((s: string) => void),
 };
 
@@ -71,6 +73,29 @@ export function noteSent(chatId: string, messageId?: string) {
   state.sentByChat.set(chatId, s);
 }
 
+/** Remember a group message the agent received, so it can react to it there (and only there). */
+export function noteSeen(chatId: string, messageId?: string) {
+  if (!messageId) return;
+  const s = state.seenByChat.get(chatId) ?? new Set<string>();
+  s.add(String(messageId)); if (s.size > 1000) s.delete(s.values().next().value as string);
+  state.seenByChat.set(chatId, s);
+}
+/** Whether a message is one of this group's (seen or sent by the agent here). */
+export function inGroup(chatId: string, messageId: string): boolean {
+  return !!(state.seenByChat.get(chatId)?.has(messageId) || state.sentByChat.get(chatId)?.has(messageId));
+}
+/** The group chat an OpenClaw session belongs to, if it is a BlueChatBox group session. */
+export function groupChatOf(sessionKey?: string): string | undefined {
+  if (!sessionKey) return undefined;
+  const k = String(sessionKey);
+  return state.runs.get(k)?.chatId ?? state.groupSessions.get(k) ?? /:bluechatbox:group:([^:]+)$/i.exec(k)?.[1];
+}
+/** Whether this session is now running a group turn someone other than the owner started. */
+export function nonOwnerSession(sessionKey?: string): boolean {
+  const r = sessionKey ? state.runs.get(String(sessionKey)) : undefined;
+  return !!r && !r.fromOwner;
+}
+
 /** Whether a group message is for the agent: an @mention or its name, or a reply to one of its messages. */
 export function addressed(m: any, text: string): boolean {
   const t = text.toLowerCase();
@@ -86,6 +111,7 @@ export function addressed(m: any, text: string): boolean {
 /** Called when a group message is dispatched to the agent: records who the run is for. */
 export function startRun(sessionKey: string | undefined, r: Requester) {
   if (!sessionKey) return;
+  state.groupSessions.set(sessionKey, r.chatId);
   const cur = state.runs.get(sessionKey);
   // A queued follow-up joins the current run: it stays the owner's only if both are, and the
   // requester shown to the owner is the non-owner one.
@@ -141,6 +167,8 @@ function summarize(toolName: string, params: any): string {
 
 // Tools that only talk inside the conversation (replying, reacting) need no asking: chatting does not.
 const CHAT_ONLY = new Set(["message", "react", "bluechatbox_react", "bluechatbox_choices"]);
+// The plugin's own tools that work on the owner's private chats and profile: never for someone else.
+const OWNER_ONLY = new Set(["bluechatbox_search", "bluechatbox_edit", "bluechatbox_set_about", "bluechatbox_set_avatar", "bluechatbox_new_chat", "bluechatbox_report_issue"]);
 // OpenClaw's tool loader: it only fetches a tool's description so the model can call it, and the real
 // call that follows is checked. Asking the owner about it would mean two cards for one request.
 const NOT_AN_ACTION = new Set(["tool_search"]);
@@ -152,6 +180,13 @@ export async function gate(event: any, ctx: any): Promise<{ block: true; blockRe
   const tool = String(event?.toolName ?? "");
   if (!tool) return { block: true, blockReason: "Only your owner can make you use tools in this group." };
   if (NOT_AN_ACTION.has(tool)) return undefined;
+  if (OWNER_ONLY.has(tool)) return { block: true, blockReason: `${tool} only works for your owner. Tell ${run.name} you can't do that for them.` };
+  // A reaction is just talking only when it lands on a message in this group.
+  if (tool === "bluechatbox_react" || tool === "react") {
+    const mid = String(event?.params?.message_id ?? event?.params?.messageId ?? "");
+    if (!mid || inGroup(run.chatId, mid)) return undefined;
+    return { block: true, blockReason: "You can only react to messages in this group here." };
+  }
   if (CHAT_ONLY.has(tool) && (tool !== "message" || (isReplyHere(event?.params, run.chatId) && !hasMedia(event?.params)))) return undefined;
   const c = state.client;
   if (!c) return { block: true, blockReason: "Only your owner can make you use tools in this group right now." };

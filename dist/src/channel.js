@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.8.1";
+const PLUGIN_VERSION = "0.8.2";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -767,8 +767,9 @@ const bluechatboxPlugin = {
                 const senderUser = String(m.sender?.username ?? "").replace(/^@/, "");
                 const senderWho = senderUser ? `${senderName} (@${senderUser})` : senderName;
                 if (m.id ?? m.message_id) {
-                  lastInbound.id = String(m.id ?? m.message_id);
-                  lastInbound.byChat[chatId] = lastInbound.id;
+                  const mid = String(m.id ?? m.message_id);
+                  lastInbound.byChat[chatId] = mid;
+                  if (group) gr.noteSeen(chatId, mid);
                 }
                 const raw = String(m.content ?? m.text ?? "");
                 let { text, items } = parseAttachments(raw);

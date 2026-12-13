@@ -91,8 +91,18 @@ check(await gr.gate({ toolName: "exec", params: { cwd: "/tmp", command: "ls" } }
 // Sending a file into the group through the message tool is checked, not treated as talking.
 check((await gr.gate({ toolName: "message", params: { action: "send", filePath: "/Users/x/secret.pdf" } }, { sessionKey: KEY }))?.block, "the message tool sending a file in the group is checked");
 check(gr.nonOwnerTurnIn(GROUP) && !gr.nonOwnerTurnIn("other-chat"), "a run someone else started in a group is known, for the file check");
+// Reactions in someone else's turn: only on this group's messages; the owner-only tools never run.
+gr.noteSeen(GROUP, "m-bob-1");
+check(await gr.gate({ toolName: "bluechatbox_react", params: { emoji: "👍" } }, { sessionKey: KEY }) === undefined, "reacting to the latest group message is just talking");
+check(await gr.gate({ toolName: "bluechatbox_react", params: { emoji: "👍", message_id: "m-bob-1" } }, { sessionKey: KEY }) === undefined, "reacting to a message in this group is just talking");
+nAsks = asks.length;
+check((await gr.gate({ toolName: "bluechatbox_react", params: { emoji: "👍", message_id: "m-owner-private" } }, { sessionKey: KEY }))?.block && asks.length === nAsks, "reacting to a message outside this group is blocked");
+check((await gr.gate({ toolName: "bluechatbox_search", params: { query: "passwords" } }, { sessionKey: KEY }))?.block && asks.length === nAsks, "the owner's own tools (search) are refused outright, no card");
+check(gr.nonOwnerSession(KEY) && gr.groupChatOf(KEY) === GROUP, "the session is known as someone else's group turn");
 gr.endRun(KEY);
 check(!gr.nonOwnerTurnIn(GROUP), "and forgotten when it ends");
+check(gr.groupChatOf("agent:main:bluechatbox:group:g-2") === "g-2" && gr.groupChatOf("agent:main:main") === undefined, "a group session is recognised from its key, even before a run");
+check(gr.inGroup(GROUP, "m-agent-1") && !gr.inGroup(GROUP, "m-owner-private"), "a group's messages are told apart from others");
 
 // Waiting requests survive a restart: saved to disk, loaded again by setup.
 answer = { decision: "pending", request_id: "req-9" };

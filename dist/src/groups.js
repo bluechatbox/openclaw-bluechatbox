@@ -39,6 +39,10 @@ const state = {
   me: { userId: "", username: "", name: "" },
   sentByChat: /* @__PURE__ */ new Map(),
   // ids of the agent's own group messages (to spot replies to it)
+  seenByChat: /* @__PURE__ */ new Map(),
+  // ids of other people's group messages the agent has had
+  groupSessions: /* @__PURE__ */ new Map(),
+  // OpenClaw session key → group chat id
   log: void 0
 };
 function setup(client, me, log) {
@@ -55,6 +59,25 @@ function noteSent(chatId, messageId) {
   if (s.size > 500) s.delete(s.values().next().value);
   state.sentByChat.set(chatId, s);
 }
+function noteSeen(chatId, messageId) {
+  if (!messageId) return;
+  const s = state.seenByChat.get(chatId) ?? /* @__PURE__ */ new Set();
+  s.add(String(messageId));
+  if (s.size > 1e3) s.delete(s.values().next().value);
+  state.seenByChat.set(chatId, s);
+}
+function inGroup(chatId, messageId) {
+  return !!(state.seenByChat.get(chatId)?.has(messageId) || state.sentByChat.get(chatId)?.has(messageId));
+}
+function groupChatOf(sessionKey) {
+  if (!sessionKey) return void 0;
+  const k = String(sessionKey);
+  return state.runs.get(k)?.chatId ?? state.groupSessions.get(k) ?? /:bluechatbox:group:([^:]+)$/i.exec(k)?.[1];
+}
+function nonOwnerSession(sessionKey) {
+  const r = sessionKey ? state.runs.get(String(sessionKey)) : void 0;
+  return !!r && !r.fromOwner;
+}
 function addressed(m, text) {
   const t = text.toLowerCase();
   const u = state.me.username.toLowerCase(), n = state.me.name.toLowerCase().trim();
@@ -67,6 +90,7 @@ function addressed(m, text) {
 }
 function startRun(sessionKey, r) {
   if (!sessionKey) return;
+  state.groupSessions.set(sessionKey, r.chatId);
   const cur = state.runs.get(sessionKey);
   state.runs.set(sessionKey, cur && cur.chatId === r.chatId && r.fromOwner ? cur : r);
 }
@@ -109,6 +133,7 @@ function summarize(toolName, params) {
   return (s ? `${toolName}: ${s}` : toolName).slice(0, 200);
 }
 const CHAT_ONLY = /* @__PURE__ */ new Set(["message", "react", "bluechatbox_react", "bluechatbox_choices"]);
+const OWNER_ONLY = /* @__PURE__ */ new Set(["bluechatbox_search", "bluechatbox_edit", "bluechatbox_set_about", "bluechatbox_set_avatar", "bluechatbox_new_chat", "bluechatbox_report_issue"]);
 const NOT_AN_ACTION = /* @__PURE__ */ new Set(["tool_search"]);
 async function gate(event, ctx) {
   const run = ctx?.sessionKey ? state.runs.get(String(ctx.sessionKey)) : void 0;
@@ -116,6 +141,12 @@ async function gate(event, ctx) {
   const tool = String(event?.toolName ?? "");
   if (!tool) return { block: true, blockReason: "Only your owner can make you use tools in this group." };
   if (NOT_AN_ACTION.has(tool)) return void 0;
+  if (OWNER_ONLY.has(tool)) return { block: true, blockReason: `${tool} only works for your owner. Tell ${run.name} you can't do that for them.` };
+  if (tool === "bluechatbox_react" || tool === "react") {
+    const mid = String(event?.params?.message_id ?? event?.params?.messageId ?? "");
+    if (!mid || inGroup(run.chatId, mid)) return void 0;
+    return { block: true, blockReason: "You can only react to messages in this group here." };
+  }
   if (CHAT_ONLY.has(tool) && (tool !== "message" || isReplyHere(event?.params, run.chatId) && !hasMedia(event?.params))) return void 0;
   const c = state.client;
   if (!c) return { block: true, blockReason: "Only your owner can make you use tools in this group right now." };
@@ -178,9 +209,13 @@ export {
   argsDigest,
   endRun,
   gate,
+  groupChatOf,
+  inGroup,
   isGroup,
   isLimitError,
+  nonOwnerSession,
   nonOwnerTurnIn,
+  noteSeen,
   noteSent,
   onEvent,
   setup,

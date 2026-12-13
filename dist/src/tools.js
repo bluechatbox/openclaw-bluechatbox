@@ -1,7 +1,9 @@
 import { BcbClient, loadCreds } from "./client.js";
 import * as sc from "./sidechats.js";
+import * as gr from "./groups.js";
 const lastInbound = { byChat: {} };
 function ownerOnly(t) {
+  if (gr.nonOwnerSession(t?.sessionKey)) throw new Error("This tool only works for your owner.");
   if (String(t?.messageChannel ?? t?.deliveryContext?.channel ?? "").toLowerCase() === "bluechatbox") return;
   if (t?.senderIsOwner === true) return;
   throw new Error("BlueChatBox tools only work for the agent's owner, from BlueChatBox or an owner session.");
@@ -38,9 +40,18 @@ function registerBluechatboxTools(api) {
       }
     },
     async execute(_id, p) {
-      ownerOnly(t);
-      const messageId = p.message_id ?? lastInbound.byChat[currentChat(t)] ?? lastInbound.id;
-      if (!messageId) throw new Error("No message to react to yet. Give a message_id.");
+      const group = gr.groupChatOf(t?.sessionKey);
+      let messageId;
+      if (group) {
+        messageId = p.message_id ? String(p.message_id) : lastInbound.byChat[group];
+        if (!messageId) throw new Error("No message to react to yet. Give a message_id.");
+        if (!gr.inGroup(group, messageId)) throw new Error("You can only react to messages in this group here.");
+      } else {
+        ownerOnly(t);
+        const chat = currentChat(t) || loadCreds()?.ownerChatId || "";
+        messageId = p.message_id ? String(p.message_id) : lastInbound.byChat[chat];
+        if (!messageId) throw new Error("No message to react to yet. Give a message_id.");
+      }
       await client().call("react_to_message", { message_id: messageId, emoji: p.emoji, ...p.remove ? { remove: true } : {} });
       return ok(p.remove ? "Reaction removed." : `Reacted with ${p.emoji}.`);
     }

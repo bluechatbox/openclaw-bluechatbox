@@ -1,14 +1,17 @@
 // Agent tools: things a person can do in a BlueChatBox chat that the agent can do too.
 import { BcbClient, loadCreds } from "./client.js";
 import * as sc from "./sidechats.js";
+import * as gr from "./groups.js";
 
-// Id of the owner's most recent message (overall and per chat), so "react" works without the agent knowing ids.
-export const lastInbound: { id?: string; byChat: Record<string, string> } = { byChat: {} };
+// Id of the latest message the agent got in each chat, so "react" works without the agent knowing ids.
+export const lastInbound: { byChat: Record<string, string> } = { byChat: {} };
 
 // These tools act with the agent's own BlueChatBox sign-in on the owner's private chats, so they run only
 // for the owner: in a BlueChatBox conversation (BlueChatBox lets only the owner talk to the agent) or in a
 // session OpenClaw marks as the owner's. Anyone else reaching this agent through another channel can't.
 function ownerOnly(t: any) {
+  // In a group, a turn someone else started never counts as the owner's.
+  if (gr.nonOwnerSession(t?.sessionKey)) throw new Error("This tool only works for your owner.");
   if (String(t?.messageChannel ?? t?.deliveryContext?.channel ?? "").toLowerCase() === "bluechatbox") return;
   if (t?.senderIsOwner === true) return;
   throw new Error("BlueChatBox tools only work for the agent's owner, from BlueChatBox or an owner session.");
@@ -46,9 +49,19 @@ export function registerBluechatboxTools(api: any) {
       },
     },
     async execute(_id: string, p: any) {
-      ownerOnly(t);
-      const messageId = p.message_id ?? lastInbound.byChat[currentChat(t)] ?? lastInbound.id;
-      if (!messageId) throw new Error("No message to react to yet. Give a message_id.");
+      // In a group: only that group's messages. Elsewhere: the owner's own chats, as before.
+      const group = gr.groupChatOf(t?.sessionKey);
+      let messageId: string | undefined;
+      if (group) {
+        messageId = p.message_id ? String(p.message_id) : lastInbound.byChat[group];
+        if (!messageId) throw new Error("No message to react to yet. Give a message_id.");
+        if (!gr.inGroup(group, messageId)) throw new Error("You can only react to messages in this group here.");
+      } else {
+        ownerOnly(t);
+        const chat = currentChat(t) || loadCreds()?.ownerChatId || "";
+        messageId = p.message_id ? String(p.message_id) : lastInbound.byChat[chat];
+        if (!messageId) throw new Error("No message to react to yet. Give a message_id.");
+      }
       await client().call("react_to_message", { message_id: messageId, emoji: p.emoji, ...(p.remove ? { remove: true } : {}) });
       return ok(p.remove ? "Reaction removed." : `Reacted with ${p.emoji}.`);
     },
