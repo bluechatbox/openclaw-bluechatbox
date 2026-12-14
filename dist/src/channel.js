@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.8.6";
+const PLUGIN_VERSION = "0.8.7";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -238,6 +238,7 @@ function dbg(...a) {
   }
 }
 const squash = (t) => t.replace(/\s+/g, " ").trim();
+const stripMediaLines = (t) => t.replace(/^[ \t]*MEDIA:[^\n]*(\n|$)/gm, "").trimEnd();
 function messageIdOf(r) {
   return r?.message?.id ?? r?.id ?? void 0;
 }
@@ -976,7 +977,7 @@ ${card}` : card;
                 };
                 const onPartialReply = async (p) => {
                   if (task.stopped) return;
-                  const t = bcbBullets(String(p?.text ?? "")).trimEnd();
+                  const t = bcbBullets(stripMediaLines(String(p?.text ?? ""))).trimEnd();
                   dbg("partial", t.length);
                   if (!t.trim()) return;
                   if (live.text && !t.startsWith(live.text.slice(0, 40))) await liveFinish();
@@ -1126,7 +1127,7 @@ ${m.your_person_instructions}]
                         await (async () => {
                           dbg("deliver", { text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
                           const buttons = presentationButtons(out);
-                          const t = buttons ? presentationText(out) : out.text ?? "";
+                          const t = stripMediaLines(buttons ? presentationText(out) : out.text ?? "");
                           const files = payloadMedia(out);
                           if (files.length === 0) {
                             const body = bcbBullets(t).trim();
@@ -1172,12 +1173,18 @@ ${body}`;
                             stream.at = Date.now();
                             return;
                           }
-                          await liveFinish();
+                          if (finishing) await finishing;
+                          await live.chain;
+                          const said = squash(bcbBullets(t));
+                          const onScreen = !!said && (!!live.id && squash(live.text).startsWith(said.slice(0, 60)) || shown.some((x) => x.includes(said)) || !!stream.id && squash(stream.text).includes(said));
+                          if (onScreen && live.id && said.length >= squash(live.text).length) await liveFinish(bcbBullets(t).trim());
+                          else await liveFinish();
                           await finishStream();
+                          const caption = onScreen ? "" : t;
                           const failed = [];
                           for (let i = 0; i < files.length; i++) {
                             try {
-                              await sendOneFile(client, chatId, files[i], i === 0 && t.trim() ? t : void 0);
+                              await sendOneFile(client, chatId, files[i], i === 0 && caption.trim() ? caption : void 0);
                             } catch (e) {
                               failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`);
                             }
@@ -1246,6 +1253,7 @@ export {
   dbg,
   presentationButtons,
   splitText,
+  stripMediaLines,
   toolStatus,
   withChoices
 };

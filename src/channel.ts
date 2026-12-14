@@ -15,7 +15,7 @@ import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.8.6";
+const PLUGIN_VERSION = "0.8.7";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -209,6 +209,8 @@ import * as fsDbg from "node:fs"; import * as osDbg from "node:os"; import * as 
 const DBG_ON = process.env.BLUECHATBOX_DEBUG === "1" || fsDbg.existsSync(pathDbg.join(osDbg.homedir(), ".openclaw", "bluechatbox", "debug"));
 export function dbg(...a: any[]) { if (!DBG_ON) return; try { fsDbg.appendFileSync("/tmp/bcb-openclaw-debug.log", `${new Date().toISOString()} ${a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")}\n`); } catch {} }
 const squash = (t: string) => t.replace(/\s+/g, " ").trim();
+// "MEDIA:<path>" lines tell OpenClaw to attach a file; they aren't text for the chat (the file is sent on its own).
+export const stripMediaLines = (t: string) => t.replace(/^[ \t]*MEDIA:[^\n]*(\n|$)/gm, "").trimEnd();
 
 function messageIdOf(r: any): string | undefined { return r?.message?.id ?? r?.id ?? undefined; }
 
@@ -805,7 +807,7 @@ export const bluechatboxPlugin: any = {
               };
               const onPartialReply = async (p: any) => {
                 if (task.stopped) return;   // Stop was tapped: nothing more from this request
-                const t = bcbBullets(String(p?.text ?? "")).trimEnd();
+                const t = bcbBullets(stripMediaLines(String(p?.text ?? ""))).trimEnd();
                 dbg("partial", t.length);
                 if (!t.trim()) return;
                 // A new assistant message (after a tool call, say) starts its own bubble.
@@ -903,7 +905,7 @@ export const bluechatboxPlugin: any = {
                 deliver: async (out: any) => { if (task.stopped) { dbg("muted after stop"); return; } task.lastOut = Date.now(); try { await (async () => {
                   dbg("deliver", { text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
                   const buttons = presentationButtons(out);
-                  const t = buttons ? presentationText(out) : (out.text ?? "");
+                  const t = stripMediaLines(buttons ? presentationText(out) : (out.text ?? ""));
                   const files = payloadMedia(out);
                   if (files.length === 0) {
                     const body = bcbBullets(t).trim();
@@ -935,10 +937,20 @@ export const bluechatboxPlugin: any = {
                     stream.id = messageIdOf(r); stream.text = body; stream.edits = 0; stream.at = Date.now();
                     return;
                   }
-                  await liveFinish(); await finishStream();
+                  if (finishing) await finishing;
+                  await live.chain;
+                  // The text already streamed in as its own message: send the files without it as a caption,
+                  // or the reply shows twice (once streamed, once under the photo).
+                  const said = squash(bcbBullets(t));
+                  const onScreen = !!said && ((!!live.id && squash(live.text).startsWith(said.slice(0, 60)))
+                    || shown.some(x => x.includes(said)) || (!!stream.id && squash(stream.text).includes(said)));
+                  if (onScreen && live.id && said.length >= squash(live.text).length) await liveFinish(bcbBullets(t).trim());
+                  else await liveFinish();
+                  await finishStream();
+                  const caption = onScreen ? "" : t;
                   const failed: string[] = [];
                   for (let i = 0; i < files.length; i++) {
-                    try { await sendOneFile(client, chatId, files[i], i === 0 && t.trim() ? t : undefined); }
+                    try { await sendOneFile(client, chatId, files[i], i === 0 && caption.trim() ? caption : undefined); }
                     catch (e: any) { failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`); }
                   }
                   if (failed.length) await sendText(`${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`);
