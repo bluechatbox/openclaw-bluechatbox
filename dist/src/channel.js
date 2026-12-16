@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.6";
+const PLUGIN_VERSION = "0.9.7";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -497,6 +497,22 @@ const bluechatboxPlugin = {
                 for (const [id, ch] of sc.side.chats) if (!ch?.is_main && !ch?.title && !ch?.title_e2e && held.has(id)) ch.title = held.get(id);
               }
               await resendTitles();
+              if (it.on) {
+                try {
+                  const back = await e.restorable([...sc.side.chats.values()]);
+                  for (const b of back) {
+                    try {
+                      await client.call("restore_side_chat", b, signal);
+                      await e.restored(b.chat_id);
+                    } catch (err) {
+                      dbg("restore_side_chat:", String(err?.message ?? err));
+                    }
+                  }
+                  if (back.length) await sc.refreshChats(client, signal);
+                } catch (err) {
+                  dbg("restore:", String(err?.message ?? err));
+                }
+              }
             }
             for (const t of running.values()) if (t.card && !t.done && !t.stopped && !t.ended) await editCard(t, "running", true);
             await e.resyncDone(String(it.chat_id), it.since ? String(it.since) : void 0);

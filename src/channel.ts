@@ -15,7 +15,7 @@ import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.6";
+const PLUGIN_VERSION = "0.9.7";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -460,6 +460,18 @@ export const bluechatboxPlugin: any = {
               await sc.refreshChats(client, signal);
               if (it.on) for (const [id, ch] of sc.side.chats) if (!ch?.is_main && !ch?.title && !ch?.title_e2e && held.has(id)) ch.title = held.get(id);
               await resendTitles();
+              // After the owner's new device restarted encryption: hand back the Instructions and pictures of side
+              // chats that nobody in the new group can open any more (this agent still holds what it had checked).
+              if (it.on) {
+                try {
+                  const back = await e.restorable([...sc.side.chats.values()]);
+                  for (const b of back) {
+                    try { await client.call("restore_side_chat", b, signal); await e.restored(b.chat_id); }
+                    catch (err: any) { dbg("restore_side_chat:", String(err?.message ?? err)); }
+                  }
+                  if (back.length) await sc.refreshChats(client, signal);
+                } catch (err: any) { dbg("restore:", String(err?.message ?? err)); }
+              }
             }
             for (const t of running.values()) if (t.card && !t.done && !t.stopped && !t.ended) await editCard(t, "running", true);
             await e.resyncDone(String(it.chat_id), it.since ? String(it.since) : undefined);

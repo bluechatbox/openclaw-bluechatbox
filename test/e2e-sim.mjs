@@ -583,6 +583,14 @@ check(r.messages.filter(m => m.e2e).every(m => m.content), "every encrypted row 
 // 8. A restart while encryption stays on (the owner's new device starts the group afresh, 15 Dec 2026):
 // the generation moves on with no "off" in between; the agent drops its copy, joins the new group and stays encrypted.
 {
+  // Before the restart the agent reads a side chat's Instructions and picture (and remembers them).
+  ownerSync();
+  srv.chats.set("side-keep", { chat_id: "side-keep", title: "", description: "", description_e2e: sealD({ description: "Keep answers short", ...bindD("side-keep") }),
+    image_e2e: sealD({ photo: JSON.stringify({ id: "f-pic", key: "k", nonce: "n", sha256: "h" }), main: MAIN }) });
+  srv.chats.set("side-gone", { chat_id: "side-gone", title: "", description: "", description_e2e: sealD({ description: "Removed later", ...bindD("side-gone") }) });
+  let l8 = await client.call("list_owner_chats", {});
+  check(l8.chats.find(c => c.chat_id === "side-keep").description === "Keep answers short" && (await e.restorable(l8.chats)).length === 0, "before a restart there is nothing to hand back");
+  Object.assign(srv.chats.get("side-gone"), { description_e2e: null });   // the owner removed these Instructions before the restart
   srv.gen = (srv.gen ?? 0) + 1; srv.commits = []; srv.welcomes = [];
   web.deleteGroup(g); web.createGroup(g);
   for (const [, l] of devs(AGENT)) if (l.length < 2) await e.register();   // the stand-in server has run low on the agent's key packages
@@ -595,6 +603,22 @@ check(r.messages.filter(m => m.e2e).every(m => m.content), "every encrypted row 
   const row = srv.rows.at(-1);
   check(!!row.e2e && ownerRead(row).text === "reply after the restart", "…and its reply goes out encrypted in the new group");
   check(await e.pairState() === "on", "…and the pair still counts as encrypted");
+  // The hand-back: Instructions and pictures nobody in the new group can open are sent again by the agent.
+  l8 = await client.call("list_owner_chats", {});
+  const kept8 = l8.chats.find(c => c.chat_id === "side-keep");
+  check(kept8.description === "" && !e.verified(kept8, "description"), "after the restart the old Instructions can't be opened (and aren't followed)");
+  const back = await e.restorable(l8.chats);
+  check(back.length === 1 && back[0].chat_id === "side-keep", "only the side chat whose Instructions and picture are still there is handed back");
+  const bd = ownerTitle(back[0].description_e2e), bp = ownerTitle(back[0].image_e2e);
+  check(bd?.description === "Keep answers short" && bd.for === "side-keep" && bd.field === "description" && bd.gen === srv.gen && bd.restored === true, "the owner's new device can read the handed-back Instructions, tied to their chat and the new generation");
+  check(JSON.parse(bp?.photo ?? "{}").id === "f-pic" && bp.main === MAIN && bp.for === "side-keep", "…and the handed-back picture key");
+  Object.assign(srv.chats.get("side-keep"), { description_e2e: back[0].description_e2e, image_e2e: back[0].image_e2e });
+  await e.restored("side-keep");
+  l8 = await client.call("list_owner_chats", {});
+  const again8 = l8.chats.find(c => c.chat_id === "side-keep");
+  check(again8.description === "Keep answers short" && e.verified(again8, "description"), "the agent follows the handed-back Instructions again");
+  check((await e.restorable(l8.chats)).length === 0, "nothing is handed back twice");
+  srv.chats.delete("side-keep"); srv.chats.delete("side-gone");
 }
 
 console.log(`\nAll ${ok} checks passed.`);

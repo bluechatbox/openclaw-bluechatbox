@@ -933,7 +933,8 @@ ${token}` : token;
       if (!x || typeof x !== "object") return;
       if (typeof x.title_e2e?.msg === "string") items.push({ o: x, field: "title", blob: x.title_e2e });
       if (typeof x.description_e2e?.msg === "string") items.push({ o: x, field: "description", blob: x.description_e2e });
-      for (const k of Object.keys(x)) if (k !== "title_e2e" && k !== "description_e2e") walk(x[k]);
+      if (typeof x.image_e2e?.msg === "string" && typeof x.chat_id === "string") items.push({ o: x, field: "photo", blob: x.image_e2e });
+      for (const k of Object.keys(x)) if (k !== "title_e2e" && k !== "description_e2e" && k !== "image_e2e") walk(x[k]);
     };
     walk(r);
     const carriers = [];
@@ -963,7 +964,7 @@ ${token}` : token;
         await this.load();
         let synced = false;
         for (const it of items) {
-          const key = `${it.field === "title" ? "t" : "d"}:${crypto.createHash("sha256").update(it.blob.msg).digest("base64url")}`;
+          const key = `${it.field === "title" ? "t" : it.field === "photo" ? "p" : "d"}:${crypto.createHash("sha256").update(it.blob.msg).digest("base64url")}`;
           let p = this.plain.get(key);
           if (!p && main) {
             try {
@@ -981,13 +982,25 @@ ${token}` : token;
               if (typeof body.field === "string") bind.field = body.field;
               if (typeof body.gen === "number") bind.gen = body.gen;
               if (typeof body.rev === "number") bind.rev = body.rev;
-              p = { chat_id: main, text: String(body[it.field] ?? ""), at: Date.now(), bind };
+              bind.seen = Number(s?.generation ?? 0);
+              p = { chat_id: main, text: String(body[it.field] ?? ""), at: Date.now(), bind, ...it.field === "photo" ? { extra: { main: String(body.main ?? "") } } : {} };
             } catch {
               p = { chat_id: main, text: null, failed: "unreadable", at: Date.now() };
             }
             this.keep(key, p);
           }
-          const ok = !!p && p.text !== null && this.boundTo(p, it.field, dest ?? (typeof it.o.chat_id === "string" ? it.o.chat_id : void 0), Number(s?.generation ?? 0));
+          const where = dest ?? (typeof it.o.chat_id === "string" ? it.o.chat_id : void 0), genNow = Number(s?.generation ?? 0);
+          const ok = !!p && p.text !== null && this.boundTo(p, it.field, where, genNow);
+          if (it.field === "photo") {
+            if (on && ok && where && p.text && p.bind?.seen === genNow) {
+              this.keepSide(where, genNow, { p: { photo: p.text, main: String(p.extra?.main ?? "") } });
+              let f = this.okFields.get(it.o);
+              if (!f) this.okFields.set(it.o, f = /* @__PURE__ */ new Set());
+              f.add("photo");
+            }
+            continue;
+          }
+          if (on && ok && where && it.field === "description") this.keepSide(where, genNow, { d: p.text ? { text: p.text, rev: Number(p.bind?.rev ?? 0) } : null });
           if (on) {
             it.o[it.field] = ok ? p.text : "";
             opened.add(tag(it.o, it.field));
@@ -1023,6 +1036,65 @@ ${token}` : token;
     if (b.rev < (revs[key] ?? 0)) return false;
     revs[key] = b.rev;
     return true;
+  }
+  keepSide(chat, gen, patch) {
+    const kept = this.st.kept ??= {}, cur = { ...kept[chat] ?? { gen } };
+    cur.gen = gen;
+    if (patch.d !== void 0) {
+      if (patch.d) cur.d = patch.d;
+      else delete cur.d;
+    }
+    if (patch.p !== void 0) {
+      if (patch.p) cur.p = patch.p;
+      else delete cur.p;
+    }
+    if (cur.d || cur.p) kept[chat] = cur;
+    else delete kept[chat];
+  }
+  /** After the owner's device restarts encryption (a new generation): the side chats whose Instructions or
+   *  picture are still there but can't be opened in the new group, with the copy this install last decrypted
+   *  and checked, encrypted again for the new group. `chats` is the list as just read. The caller sends each
+   *  with restore_side_chat and then calls restored(). Nothing is restored for a side chat whose Instructions
+   *  or picture the owner has removed. */
+  async restorable(chats) {
+    const main = this.creds.ownerChatId;
+    if (!main || !this.active) return [];
+    const s = await this.state(main).catch(() => null);
+    if (!s?.on) return [];
+    const gen = Number(s.generation ?? 0), out = [];
+    for (const c of chats) {
+      const chat = typeof c?.chat_id === "string" ? c.chat_id : "", k = chat ? this.st.kept?.[chat] : void 0;
+      if (!k || c?.is_main || k.gen >= gen) continue;
+      const item = { chat_id: chat };
+      if (k.d && c.description_e2e && !this.verified(c, "description")) {
+        const rev = Math.max(Date.now(), (this.st.revs?.[`${chat}:description`] ?? 0) + 1, k.d.rev + 1);
+        const bind = { for: chat, field: "description", gen, rev };
+        const e = await this.encrypt(main, { description: k.d.text, ...bind, restored: true });
+        await this.run(async () => {
+          this.keep(`d:${crypto.createHash("sha256").update(e.msg).digest("base64url")}`, { chat_id: main, text: k.d.text, at: Date.now(), bind: { ...bind, seen: gen } });
+        });
+        item.description_e2e = e;
+      }
+      if (k.p && c.image_e2e && !this.verified(c, "photo")) {
+        const bind = { for: chat, field: "photo", gen, rev: Date.now() };
+        const e = await this.encrypt(main, { photo: k.p.photo, main: k.p.main, ...bind, restored: true });
+        await this.run(async () => {
+          this.keep(`p:${crypto.createHash("sha256").update(e.msg).digest("base64url")}`, { chat_id: main, text: k.p.photo, at: Date.now(), bind: { ...bind, seen: gen }, extra: { main: k.p.main } });
+        });
+        item.image_e2e = e;
+      }
+      if (item.description_e2e || item.image_e2e) out.push(item);
+    }
+    return out;
+  }
+  /** A side chat's hand-back was accepted by the server: its kept copy now belongs to the current generation. */
+  async restored(chat) {
+    const s = await this.state(this.creds.ownerChatId).catch(() => null);
+    if (!s) return;
+    await this.run(async () => {
+      const k = this.st.kept?.[chat];
+      if (k) k.gen = Number(s.generation ?? 0);
+    });
   }
   okFields = /* @__PURE__ */ new WeakMap();
   // objects whose title / description was decrypted and checked here
