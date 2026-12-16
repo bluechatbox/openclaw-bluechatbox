@@ -580,6 +580,23 @@ r = await client.call("wait_for_messages", { after: 0 });
 check(r.messages.find(m => m.id === "m3")?.content.startsWith("🔒"), "older messages show as unreadable on the new install");
 check(r.messages.filter(m => m.e2e).every(m => m.content), "every encrypted row has something to show");
 
+// 8. A restart while encryption stays on (the owner's new device starts the group afresh, 15 Dec 2026):
+// the generation moves on with no "off" in between; the agent drops its copy, joins the new group and stays encrypted.
+{
+  srv.gen = (srv.gen ?? 0) + 1; srv.commits = []; srv.welcomes = [];
+  web.deleteGroup(g); web.createGroup(g);
+  for (const [, l] of devs(AGENT)) if (l.length < 2) await e.register();   // the stand-in server has run low on the agent's key packages
+  for (const [d, l] of [...devs(OWNER)]) if (!l.length) devs(OWNER).delete(d);   // an owner device with no key package left can't be added (it joins later)
+  ownerSync(); e.states?.clear?.();
+  const q8 = ownerSend(MAIN, "after an automatic restart");
+  const rr = await client.call("wait_for_messages", { after: q8 - 1 });
+  check(rr.messages[0].content === "after an automatic restart" && await e.inboundOk(rr.messages[0]), "a restart while on: the agent joins the new group and reads the owner's next message");
+  await client.call("send_message", { chat_id: MAIN, content: "reply after the restart" });
+  const row = srv.rows.at(-1);
+  check(!!row.e2e && ownerRead(row).text === "reply after the restart", "…and its reply goes out encrypted in the new group");
+  check(await e.pairState() === "on", "…and the pair still counts as encrypted");
+}
+
 console.log(`\nAll ${ok} checks passed.`);
 fs.rmSync(dir, { recursive: true, force: true });
 process.exit(0);
