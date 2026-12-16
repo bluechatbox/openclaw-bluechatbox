@@ -711,7 +711,8 @@ class E2e {
               ...body.buttons ? { buttons: body.buttons } : {},
               ...atts.length ? { attachments: atts } : {},
               ...Object.keys(extra).length ? { extra } : {},
-              at: Date.now()
+              at: Date.now(),
+              in: true
             };
           } catch {
             const joined = this.st.joined[main];
@@ -752,9 +753,15 @@ ${token}` : token;
     o.e2e_plain = p.text !== null;
     this.shown.add(o);
     if (p.text !== null) this.opened.add(o);
+    if (p.own) this.ownRows.add(o);
+    else this.ownRows.delete(o);
+    if (p.in && !p.own && p.text !== null) this.inRows.add(o);
+    else this.inRows.delete(o);
   }
   opened = /* @__PURE__ */ new WeakSet();
-  // rows whose content was decrypted here
+  ownRows = /* @__PURE__ */ new WeakSet();
+  inRows = /* @__PURE__ */ new WeakSet();
+  // rows decrypted here from someone else's message  // rows whose text is this agent's own (from its sent copy)   // rows whose content was decrypted here
   shown = /* @__PURE__ */ new WeakSet();
   // …or replaced by our own "can't read this" line
   /** An owner action (pause a scheduled job, stop a task, delete a chat…) that the owner's device sent
@@ -811,6 +818,8 @@ ${token}` : token;
    *  the server's word, not the owner's, whenever it was written. */
   async inboundOk(m) {
     if (!m || typeof m !== "object" || !this.creds.ownerChatId) return true;
+    if (this.ownRows.has(m)) return false;
+    if (this.opened.has(m)) return this.inRows.has(m);
     if (this.shown.has(m)) return true;
     if (!await this.pairOn()) return true;
     return !await this.pairOn(true);
@@ -827,7 +836,7 @@ ${token}` : token;
     if (id) {
       this.sentChat.set(String(id), args.chat_id);
       await this.run(async () => {
-        this.keep(keyOf(String(id), e.msg), { chat_id: args.chat_id, text: String(args.content ?? ""), reply_to: args.reply_to ?? null, at: Date.now() });
+        this.keep(keyOf(String(id), e.msg), { chat_id: args.chat_id, text: String(args.content ?? ""), reply_to: args.reply_to ?? null, at: Date.now(), own: true });
       });
     }
     return r;
@@ -845,7 +854,7 @@ ${token}` : token;
         attachments = v.attachments;
         break;
       }
-      this.keep(keyOf(String(args.message_id), e.msg), { chat_id: chatId, text: String(args.content ?? ""), ...attachments ? { attachments } : {}, at: Date.now() });
+      this.keep(keyOf(String(args.message_id), e.msg), { chat_id: chatId, text: String(args.content ?? ""), ...attachments ? { attachments } : {}, at: Date.now(), own: true });
     });
     return r;
   }
@@ -902,7 +911,7 @@ ${token}` : token;
     const r = await c.callRaw("send_message", { chat_id: args.chat_id, e2e: { ...e, files: [id] }, ...args.agent_name ? { agent_name: args.agent_name } : {} }, signal);
     const mid = r?.message?.id ?? r?.message_id ?? r?.id;
     if (mid) await this.run(async () => {
-      this.keep(keyOf(String(mid), e.msg), { chat_id: args.chat_id, text, attachments: [att], at: Date.now() });
+      this.keep(keyOf(String(mid), e.msg), { chat_id: args.chat_id, text, attachments: [att], at: Date.now(), own: true });
     });
     return r;
   }
@@ -1206,7 +1215,7 @@ ${token}` : token;
     if (mid) {
       this.sentChat.set(String(mid), args.chat_id);
       await this.run(async () => {
-        this.keep(keyOf(String(mid), e.msg), { chat_id: args.chat_id, text, extra: { poll }, at: Date.now() });
+        this.keep(keyOf(String(mid), e.msg), { chat_id: args.chat_id, text, extra: { poll }, at: Date.now(), own: true });
       });
     }
     return r;

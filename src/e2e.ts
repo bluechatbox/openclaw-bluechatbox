@@ -50,6 +50,10 @@ type Saved = { user_id: string; device_id: string; joined: Record<string, number
 type Att = { id: string; kind?: string; name?: string; mime?: string; size?: number; key: string; nonce: string; sha256: string; width?: number; height?: number; duration_ms?: number | null; view_once?: boolean };
 // extra: the body's cards (poll, location, meeting_point, contact), shown as if they were in the payload.
 type Plain = { chat_id: string; text: string | null; reply_to?: string | null; buttons?: unknown; attachments?: Att[]; extra?: Record<string, unknown>; failed?: "before_device" | "unreadable"; at: number;
+  // own: this agent sent it (kept because a sender can't decrypt its own message). Never counts as the owner's.
+  own?: boolean;
+  // in: decrypted here from the group (someone else's message). Only these count as the owner's word.
+  in?: boolean;
   // bind: what an encrypted title or description says it is for (inside the encrypted body, so the server can't change it).
   // seen: the encryption generation this install decrypted it in.
   bind?: { for?: string; field?: string; gen?: number; rev?: number; seen?: number } };
@@ -621,7 +625,7 @@ export class E2e {
               extra.poll = { ...body.poll, ...(o.poll_e2e?.multiple !== undefined ? { multiple: !!o.poll_e2e.multiple } : {}), ...(o.poll_e2e?.ends_at ? { ends_at: o.poll_e2e.ends_at } : {}) };
             }
             p = { chat_id: chat, text: String(body.text ?? ""), reply_to: body.reply_to ?? null, ...(body.buttons ? { buttons: body.buttons } : {}),
-                  ...(atts.length ? { attachments: atts } : {}), ...(Object.keys(extra).length ? { extra } : {}), at: Date.now() };
+                  ...(atts.length ? { attachments: atts } : {}), ...(Object.keys(extra).length ? { extra } : {}), at: Date.now(), in: true };
           } catch {
             const joined = this.st.joined[main];
             p = { chat_id: chat, text: null, at: Date.now(), failed: joined === undefined || Number(o.e2e.epoch) < joined ? "before_device" : "unreadable" };
@@ -658,8 +662,12 @@ export class E2e {
     o.e2e_plain = p.text !== null;
     this.shown.add(o);
     if (p.text !== null) this.opened.add(o);
+    if (p.own) this.ownRows.add(o); else this.ownRows.delete(o);
+    if (p.in && !p.own && p.text !== null) this.inRows.add(o); else this.inRows.delete(o);
   }
-  private opened = new WeakSet<object>();   // rows whose content was decrypted here
+  private opened = new WeakSet<object>();
+  private ownRows = new WeakSet<object>();
+  private inRows = new WeakSet<object>();   // rows decrypted here from someone else's message  // rows whose text is this agent's own (from its sent copy)   // rows whose content was decrypted here
   private shown = new WeakSet<object>();    // …or replaced by our own "can't read this" line
 
   /** An owner action (pause a scheduled job, stop a task, delete a chat…) that the owner's device sent
@@ -710,6 +718,11 @@ export class E2e {
    *  the server's word, not the owner's, whenever it was written. */
   async inboundOk(m: any): Promise<boolean> {
     if (!m || typeof m !== "object" || !this.creds.ownerChatId) return true;
+    // The agent's own encrypted message handed back as if the owner had sent it: never the owner's word.
+    if (this.ownRows.has(m)) return false;
+    // Text counts only when it was decrypted here as someone else's message (a remembered copy with no such
+    // mark, e.g. kept by an older version, isn't taken as a new instruction).
+    if (this.opened.has(m)) return this.inRows.has(m);
     if (this.shown.has(m)) return true;
     if (!(await this.pairOn())) return true;       // not an encrypted pair
     return !(await this.pairOn(true));             // encrypted a moment ago: ask again, the owner may just have turned it off
@@ -726,7 +739,7 @@ export class E2e {
     const id = r?.message?.id ?? r?.message_id ?? r?.id;
     if (id) {
       this.sentChat.set(String(id), args.chat_id);
-      await this.run(async () => { this.keep(keyOf(String(id), e.msg), { chat_id: args.chat_id, text: String(args.content ?? ""), reply_to: args.reply_to ?? null, at: Date.now() }); });
+      await this.run(async () => { this.keep(keyOf(String(id), e.msg), { chat_id: args.chat_id, text: String(args.content ?? ""), reply_to: args.reply_to ?? null, at: Date.now(), own: true }); });
     }
     return r;
   }
@@ -741,7 +754,7 @@ export class E2e {
     await this.run(async () => {
       let attachments: Att[] | undefined;
       for (const [k, v] of this.plain) if (k.startsWith(`${args.message_id}:`) && v.attachments?.length) { attachments = v.attachments; break; }
-      this.keep(keyOf(String(args.message_id), e.msg), { chat_id: chatId, text: String(args.content ?? ""), ...(attachments ? { attachments } : {}), at: Date.now() });
+      this.keep(keyOf(String(args.message_id), e.msg), { chat_id: chatId, text: String(args.content ?? ""), ...(attachments ? { attachments } : {}), at: Date.now(), own: true });
     });
     return r;
   }
@@ -795,7 +808,7 @@ export class E2e {
     const e = await this.encrypt(args.chat_id, { text, reply_to: null, attachments: [att] });
     const r = await c.callRaw("send_message", { chat_id: args.chat_id, e2e: { ...e, files: [id] }, ...(args.agent_name ? { agent_name: args.agent_name } : {}) }, signal);
     const mid = r?.message?.id ?? r?.message_id ?? r?.id;
-    if (mid) await this.run(async () => { this.keep(keyOf(String(mid), e.msg), { chat_id: args.chat_id, text, attachments: [att], at: Date.now() }); });
+    if (mid) await this.run(async () => { this.keep(keyOf(String(mid), e.msg), { chat_id: args.chat_id, text, attachments: [att], at: Date.now(), own: true }); });
     return r;
   }
 
@@ -1061,7 +1074,7 @@ export class E2e {
     const mid = r?.message?.id ?? r?.message_id ?? r?.id;
     if (mid) {
       this.sentChat.set(String(mid), args.chat_id);
-      await this.run(async () => { this.keep(keyOf(String(mid), e.msg), { chat_id: args.chat_id, text, extra: { poll }, at: Date.now() }); });
+      await this.run(async () => { this.keep(keyOf(String(mid), e.msg), { chat_id: args.chat_id, text, extra: { poll }, at: Date.now(), own: true }); });
     }
     return r;
   }
