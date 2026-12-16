@@ -690,7 +690,7 @@ class E2e {
             const got = this.device.process(g, unb64(o.e2e.msg));
             if (got.kind !== "app" || !got.plaintext) throw new Error(got.kind);
             const body = JSON.parse(dec.decode(got.plaintext));
-            if (body.chat_id && body.chat_id !== chat) throw new Error("wrong chat");
+            if (body.chat_id !== chat) throw new Error("wrong chat");
             const files = Array.isArray(o.e2e_files) ? o.e2e_files.map(String) : [];
             let atts = Array.isArray(body.attachments) ? body.attachments.filter((a) => a && files.includes(String(a.id)) && a.key && a.nonce && a.sha256) : [];
             if (!atts.length) {
@@ -738,10 +738,47 @@ class E2e {
       o.content = o.content ? `${o.content}
 ${token}` : token;
     }
-    if (p.reply_to && !o.reply_to) o.reply_to = p.reply_to;
-    if (p.buttons && !o.buttons) o.buttons = p.buttons;
-    for (const [k, v] of Object.entries(p.extra ?? {})) if (o[k] === void 0 || o[k] === null) o[k] = v;
+    o.reply_to = p.reply_to ?? null;
+    delete o.reply_to_id;
+    if (o.payload && typeof o.payload === "object") delete o.payload.reply_to;
+    if (p.buttons) o.buttons = p.buttons;
+    else delete o.buttons;
+    for (const k of ["location", "meeting_point", "contact", "poll"]) {
+      if (p.extra?.[k] !== void 0) o[k] = p.extra[k];
+      else delete o[k];
+    }
+    delete o.text;
     o.e2e_plain = p.text !== null;
+    this.shown.add(o);
+    if (p.text !== null) this.opened.add(o);
+  }
+  opened = /* @__PURE__ */ new WeakSet();
+  // rows whose content was decrypted here
+  shown = /* @__PURE__ */ new WeakSet();
+  // …or replaced by our own "can't read this" line
+  /** Whether the pair is encrypted as far as this computer knows (a fresh answer when the server gives one;
+   *  the server saying "off" without the owner's signed notice still counts as encrypted). */
+  async pairOn(fresh = false) {
+    const owner = this.creds.ownerChatId;
+    if (!owner) return false;
+    try {
+      return !!(await this.state(owner, fresh)).on;
+    } catch {
+      return (this.knownOn.get(owner) ?? this.st?.on?.[owner] ?? savedOn(owner)) === true;
+    }
+  }
+  /** Whether this row's content was decrypted from the group. */
+  wasOpened(m) {
+    return !!m && typeof m === "object" && this.opened.has(m);
+  }
+  /** Whether a message in the owner's chats may be acted on. In an encrypted pair only a message that was
+   *  decrypted from the group counts (or our own "can't read this" line in its place): a plain row there is
+   *  the server's word, not the owner's, whenever it was written. */
+  async inboundOk(m) {
+    if (!m || typeof m !== "object" || !this.creds.ownerChatId) return true;
+    if (this.shown.has(m)) return true;
+    if (!await this.pairOn()) return true;
+    return !await this.pairOn(true);
   }
   async sendEncrypted(c, args, signal) {
     const body = { text: String(args.content ?? ""), reply_to: args.reply_to ?? null };
@@ -837,11 +874,12 @@ ${token}` : token;
   // ---- titles (side chats and scheduled jobs) --------------------------------------------------
   // Bound to the pair: the body's chat_id is the main chat. Kept by the SHA-256 of msg, since lists
   // with the same encrypted titles are read again and again.
-  async encTitle(body) {
+  async encTitle(body, forChat) {
     const main = this.creds.ownerChatId;
-    const e = await this.encrypt(main, body);
+    const bind = forChat ? { for: forChat, field: "title", gen: Number((await this.state(main)).generation ?? 0), rev: Math.max(Date.now(), (this.st?.revs?.[`${forChat}:title`] ?? 0) + 1) } : void 0;
+    const e = await this.encrypt(main, { ...body, ...bind ?? {} });
     await this.run(async () => {
-      this.keep(`t:${crypto.createHash("sha256").update(e.msg).digest("base64url")}`, { chat_id: main, text: String(body.title ?? ""), at: Date.now() });
+      this.keep(`t:${crypto.createHash("sha256").update(e.msg).digest("base64url")}`, { chat_id: main, text: String(body.title ?? ""), at: Date.now(), ...bind ? { bind } : {} });
     });
     return e;
   }
@@ -850,7 +888,7 @@ ${token}` : token;
   /** Titles and Instructions (chats and chat events). While the pair is encrypted, only the encrypted
    *  field counts: a plain title or description beside it, or instead of it, is dropped, so the server
    *  can't put words in the owner's mouth (a side chat's Instructions reach the agent as the owner's). */
-  async decryptTitles(r, whole = false) {
+  async decryptTitles(r, whole = false, dest) {
     const FIELDS = ["title", "description"];
     const items = [];
     const walk = (x) => {
@@ -904,16 +942,22 @@ ${token}` : token;
               const got = this.device.process(g, unb64(it.blob.msg));
               const body = JSON.parse(dec.decode(got.plaintext));
               if (got.kind !== "app" || body.chat_id !== main) throw new Error("not this pair's");
-              p = { chat_id: main, text: String(body[it.field] ?? ""), at: Date.now() };
+              const bind = {};
+              if (typeof body.for === "string") bind.for = body.for;
+              if (typeof body.field === "string") bind.field = body.field;
+              if (typeof body.gen === "number") bind.gen = body.gen;
+              if (typeof body.rev === "number") bind.rev = body.rev;
+              p = { chat_id: main, text: String(body[it.field] ?? ""), at: Date.now(), bind };
             } catch {
               p = { chat_id: main, text: null, failed: "unreadable", at: Date.now() };
             }
             this.keep(key, p);
           }
+          const ok = !!p && p.text !== null && this.boundTo(p, it.field, dest ?? (typeof it.o.chat_id === "string" ? it.o.chat_id : void 0), Number(s?.generation ?? 0));
           if (on) {
-            it.o[it.field] = p && p.text !== null ? p.text : "";
+            it.o[it.field] = ok ? p.text : "";
             opened.add(tag(it.o, it.field));
-          } else if (p && p.text !== null && !it.o[it.field]) it.o[it.field] = p.text;
+          } else if (ok && !it.o[it.field]) it.o[it.field] = p.text;
         }
       });
     } finally {
@@ -923,12 +967,30 @@ ${token}` : token;
       }
     }
   }
+  /** Whether an opened title or description belongs where the server put it. Inside the encrypted body the
+   *  owner's app says which side chat it is for, which field, which encryption generation, and a revision.
+   *  Instructions must carry all of that (they reach the agent as the owner's standing instructions): one
+   *  made for another side chat, or older than one already accepted, is refused. A title is checked against
+   *  whatever it carries (titles from before this format carry nothing). */
+  boundTo(p, field, chat, gen) {
+    const b = p.bind ?? {};
+    const strict = field === "description";
+    if (b.field !== void 0 ? b.field !== field : strict) return false;
+    if (b.for !== void 0 ? !chat || b.for !== chat : strict) return false;
+    if (b.gen !== void 0 ? b.gen !== gen : strict) return false;
+    if (b.rev === void 0) return !strict;
+    if (!chat) return !strict;
+    const key = `${chat}:${field}`, revs = this.st.revs ??= {};
+    if (b.rev < (revs[key] ?? 0)) return false;
+    revs[key] = b.rev;
+    return true;
+  }
   ids = /* @__PURE__ */ new WeakMap();
   idSeq = 0;
   /** Opens encrypted fields (title_e2e / description_e2e) of one object, e.g. a chat event's data. */
-  async openFields(o) {
+  async openFields(o, chat) {
     try {
-      await this.decryptTitles(o, true);
+      await this.decryptTitles(o, true, chat);
     } catch {
       for (const f of ["title", "description"]) if (typeof o?.[f] === "string") o[f] = "";
     }
@@ -1124,7 +1186,7 @@ ${token}` : token;
     if (tool === "new_chat") return this.titled(c, tool, args, () => this.newChatEncrypted(c, args, signal), signal);
     if (tool === "set_chat_title" && args?.chat_id) {
       const { title, ...rest } = args;
-      return this.titled(c, tool, args, async () => c.callRaw(tool, { ...rest, title_e2e: await this.encTitle({ title: String(title ?? "") }) }, signal), signal);
+      return this.titled(c, tool, args, async () => c.callRaw(tool, { ...rest, title_e2e: await this.encTitle({ title: String(title ?? "") }, String(args.chat_id)) }, signal), signal);
     }
     if (tool === "report_scheduled_jobs") return this.titled(c, tool, args, () => this.jobsEncrypted(c, args, signal), signal);
     if (tool === "search_messages") {

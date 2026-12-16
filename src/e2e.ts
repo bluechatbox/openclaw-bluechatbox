@@ -38,11 +38,15 @@ type ChatState = { available: boolean; on: boolean; group_chat_id?: string; epoc
 type Saved = { user_id: string; device_id: string; joined: Record<string, number>; gen?: Record<string, number>; created?: Record<string, boolean>; on?: Record<string, boolean>;
   // need: pairs this install has seen encrypted, with the generation. Only the owner's signed notice (or the
   // local accept-off command) takes a pair out; the server saying "off" does not.
-  need?: Record<string, number> };
+  need?: Record<string, number>;
+  // revs: the newest revision accepted per side chat and field ("<chat>:description"), so an older one can't be put back.
+  revs?: Record<string, number> };
 // A file inside an encrypted message (protocol: AES-256-GCM per file, key in the MLS message).
 type Att = { id: string; kind?: string; name?: string; mime?: string; size?: number; key: string; nonce: string; sha256: string; width?: number; height?: number; duration_ms?: number | null; view_once?: boolean };
 // extra: the body's cards (poll, location, meeting_point, contact), shown as if they were in the payload.
-type Plain = { chat_id: string; text: string | null; reply_to?: string | null; buttons?: unknown; attachments?: Att[]; extra?: Record<string, unknown>; failed?: "before_device" | "unreadable"; at: number };
+type Plain = { chat_id: string; text: string | null; reply_to?: string | null; buttons?: unknown; attachments?: Att[]; extra?: Record<string, unknown>; failed?: "before_device" | "unreadable"; at: number;
+  // bind: what an encrypted title or description says it is for (inside the encrypted body, so the server can't change it).
+  bind?: { for?: string; field?: string; gen?: number; rev?: number } };
 const MAX_FILE = 20 * 1024 * 1024;     // the MCP upload_file limit
 
 // Decrypted messages show their files as the usual content tokens with a stand-in link; media.ts asks
@@ -595,7 +599,7 @@ export class E2e {
             if (got.kind !== "app" || !got.plaintext) throw new Error(got.kind);
             const body = JSON.parse(dec.decode(got.plaintext));
             // The server can't move a message between chats unnoticed.
-            if (body.chat_id && body.chat_id !== chat) throw new Error("wrong chat");
+            if (body.chat_id !== chat) throw new Error("wrong chat");
             // Only files the server tied to this message (e2e_files) count.
             const files: string[] = Array.isArray(o.e2e_files) ? o.e2e_files.map(String) : [];
             let atts = Array.isArray(body.attachments)
@@ -636,10 +640,37 @@ export class E2e {
         : `[file:${String(a.name ?? "file").replace(/[\]|]/g, "_")}|${Number(a.size ?? 0)}|${a.mime ?? ""}](${url}${frag})`;
       o.content = o.content ? `${o.content}\n${token}` : token;
     }
-    if (p.reply_to && !o.reply_to) o.reply_to = p.reply_to;
-    if (p.buttons && !o.buttons) o.buttons = p.buttons;
-    for (const [k, v] of Object.entries(p.extra ?? {})) if (o[k] === undefined || o[k] === null) o[k] = v;
+    // What the agent acts on comes from inside the encrypted body only: anything the server put beside it is dropped.
+    o.reply_to = p.reply_to ?? null; delete o.reply_to_id;
+    if (o.payload && typeof o.payload === "object") delete o.payload.reply_to;
+    if (p.buttons) o.buttons = p.buttons; else delete o.buttons;
+    for (const k of ["location", "meeting_point", "contact", "poll"]) { if (p.extra?.[k] !== undefined) o[k] = p.extra[k]; else delete o[k]; }
+    delete o.text;
     o.e2e_plain = p.text !== null;
+    this.shown.add(o);
+    if (p.text !== null) this.opened.add(o);
+  }
+  private opened = new WeakSet<object>();   // rows whose content was decrypted here
+  private shown = new WeakSet<object>();    // …or replaced by our own "can't read this" line
+
+  /** Whether the pair is encrypted as far as this computer knows (a fresh answer when the server gives one;
+   *  the server saying "off" without the owner's signed notice still counts as encrypted). */
+  async pairOn(fresh = false): Promise<boolean> {
+    const owner = this.creds.ownerChatId;
+    if (!owner) return false;
+    try { return !!(await this.state(owner, fresh)).on; }
+    catch { return (this.knownOn.get(owner) ?? this.st?.on?.[owner] ?? savedOn(owner)) === true; }
+  }
+  /** Whether this row's content was decrypted from the group. */
+  wasOpened(m: any): boolean { return !!m && typeof m === "object" && this.opened.has(m); }
+  /** Whether a message in the owner's chats may be acted on. In an encrypted pair only a message that was
+   *  decrypted from the group counts (or our own "can't read this" line in its place): a plain row there is
+   *  the server's word, not the owner's, whenever it was written. */
+  async inboundOk(m: any): Promise<boolean> {
+    if (!m || typeof m !== "object" || !this.creds.ownerChatId) return true;
+    if (this.shown.has(m)) return true;
+    if (!(await this.pairOn())) return true;       // not an encrypted pair
+    return !(await this.pairOn(true));             // encrypted a moment ago: ask again, the owner may just have turned it off
   }
 
   private async sendEncrypted(c: BcbClient, args: any, signal?: AbortSignal) {
@@ -729,10 +760,12 @@ export class E2e {
   // ---- titles (side chats and scheduled jobs) --------------------------------------------------
   // Bound to the pair: the body's chat_id is the main chat. Kept by the SHA-256 of msg, since lists
   // with the same encrypted titles are read again and again.
-  private async encTitle(body: Record<string, unknown>): Promise<{ epoch: number; msg: string }> {
+  private async encTitle(body: Record<string, unknown>, forChat?: string): Promise<{ epoch: number; msg: string }> {
     const main = this.creds.ownerChatId!;
-    const e = await this.encrypt(main, body);
-    await this.run(async () => { this.keep(`t:${crypto.createHash("sha256").update(e.msg).digest("base64url")}`, { chat_id: main, text: String(body.title ?? ""), at: Date.now() }); });
+    // A side chat's title says which chat it is for, and carries a revision (see decryptTitles).
+    const bind = forChat ? { for: forChat, field: "title", gen: Number((await this.state(main)).generation ?? 0), rev: Math.max(Date.now(), (this.st?.revs?.[`${forChat}:title`] ?? 0) + 1) } : undefined;
+    const e = await this.encrypt(main, { ...body, ...(bind ?? {}) });
+    await this.run(async () => { this.keep(`t:${crypto.createHash("sha256").update(e.msg).digest("base64url")}`, { chat_id: main, text: String(body.title ?? ""), at: Date.now(), ...(bind ? { bind } : {}) }); });
     return e;
   }
 
@@ -741,7 +774,7 @@ export class E2e {
   /** Titles and Instructions (chats and chat events). While the pair is encrypted, only the encrypted
    *  field counts: a plain title or description beside it, or instead of it, is dropped, so the server
    *  can't put words in the owner's mouth (a side chat's Instructions reach the agent as the owner's). */
-  private async decryptTitles(r: any, whole = false) {
+  private async decryptTitles(r: any, whole = false, dest?: string) {
     const FIELDS = ["title", "description"] as const;
     const items: { o: any; field: "title" | "description"; blob: any }[] = [];
     const walk = (x: any) => {
@@ -782,14 +815,21 @@ export class E2e {
             const got = this.device.process(g, unb64(it.blob.msg));
             const body = JSON.parse(dec.decode(got.plaintext));
             if (got.kind !== "app" || body.chat_id !== main) throw new Error("not this pair's");
-            p = { chat_id: main, text: String(body[it.field] ?? ""), at: Date.now() };
+            const bind: NonNullable<Plain["bind"]> = {};
+            if (typeof body.for === "string") bind.for = body.for;
+            if (typeof body.field === "string") bind.field = body.field;
+            if (typeof body.gen === "number") bind.gen = body.gen;
+            if (typeof body.rev === "number") bind.rev = body.rev;
+            p = { chat_id: main, text: String(body[it.field] ?? ""), at: Date.now(), bind };
           } catch {
             p = { chat_id: main, text: null, failed: "unreadable", at: Date.now() };
           }
           this.keep(key, p);
         }
-        if (on) { it.o[it.field] = p && p.text !== null ? p.text : ""; opened.add(tag(it.o, it.field)); }
-        else if (p && p.text !== null && !it.o[it.field]) it.o[it.field] = p.text;
+        // The same checks whether it was just decrypted or remembered from before.
+        const ok = !!p && p.text !== null && this.boundTo(p, it.field, dest ?? (typeof it.o.chat_id === "string" ? it.o.chat_id : undefined), Number(s?.generation ?? 0));
+        if (on) { it.o[it.field] = ok ? p!.text : ""; opened.add(tag(it.o, it.field)); }
+        else if (ok && !it.o[it.field]) it.o[it.field] = p!.text;
       }
     }); } finally {
       // Whatever happened above: in an encrypted pair nothing plain is left standing.
@@ -799,12 +839,30 @@ export class E2e {
       }
     }
   }
+  /** Whether an opened title or description belongs where the server put it. Inside the encrypted body the
+   *  owner's app says which side chat it is for, which field, which encryption generation, and a revision.
+   *  Instructions must carry all of that (they reach the agent as the owner's standing instructions): one
+   *  made for another side chat, or older than one already accepted, is refused. A title is checked against
+   *  whatever it carries (titles from before this format carry nothing). */
+  private boundTo(p: Plain, field: "title" | "description", chat: string | undefined, gen: number): boolean {
+    const b = p.bind ?? {};
+    const strict = field === "description";
+    if (b.field !== undefined ? b.field !== field : strict) return false;
+    if (b.for !== undefined ? (!chat || b.for !== chat) : strict) return false;
+    if (b.gen !== undefined ? b.gen !== gen : strict) return false;
+    if (b.rev === undefined) return !strict;
+    if (!chat) return !strict;
+    const key = `${chat}:${field}`, revs = (this.st.revs ??= {});
+    if (b.rev < (revs[key] ?? 0)) return false;
+    revs[key] = b.rev;
+    return true;
+  }
   private ids = new WeakMap<object, number>();
   private idSeq = 0;
 
   /** Opens encrypted fields (title_e2e / description_e2e) of one object, e.g. a chat event's data. */
-  async openFields(o: any): Promise<void> {
-    try { await this.decryptTitles(o, true); }
+  async openFields(o: any, chat?: string): Promise<void> {
+    try { await this.decryptTitles(o, true, chat); }
     catch { for (const f of ["title", "description"]) if (typeof o?.[f] === "string") o[f] = ""; }   // can't tell: trust nothing plain
   }
 
@@ -986,7 +1044,7 @@ export class E2e {
     if (tool === "new_chat") return this.titled(c, tool, args, () => this.newChatEncrypted(c, args, signal), signal);
     if (tool === "set_chat_title" && args?.chat_id) {
       const { title, ...rest } = args;
-      return this.titled(c, tool, args, async () => c.callRaw(tool, { ...rest, title_e2e: await this.encTitle({ title: String(title ?? "") }) }, signal), signal);
+      return this.titled(c, tool, args, async () => c.callRaw(tool, { ...rest, title_e2e: await this.encTitle({ title: String(title ?? "") }, String(args.chat_id)) }, signal), signal);
     }
     if (tool === "report_scheduled_jobs") return this.titled(c, tool, args, () => this.jobsEncrypted(c, args, signal), signal);
     // Searching an encrypted chat happens here, over the decrypted messages: the words never go to the server.

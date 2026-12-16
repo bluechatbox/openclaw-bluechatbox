@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.3";
+const PLUGIN_VERSION = "0.9.4";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -676,7 +676,7 @@ const bluechatboxPlugin = {
           if (!s.renamed.includes(chatId)) s.renamed.push(chatId);
         } else if (kind === "chat.description_changed" && chatId) {
           const d = { ...ev?.data ?? {}, ...ev?.description !== void 0 ? { description: ev.description } : {}, ...ev?.description_e2e ? { description_e2e: ev.description_e2e } : {} };
-          await e2eRef?.openFields(d);
+          await e2eRef?.openFields(d, chatId);
           const text = String(d.description ?? "").trim();
           const c = sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false };
           c.description = text;
@@ -785,6 +785,7 @@ const bluechatboxPlugin = {
           if (lanes.get(lane) === next) lanes.delete(lane);
         });
       };
+      const plainSkips = /* @__PURE__ */ new Map();
       const handle = async (m) => {
         const id = String(m.id ?? m.message_id ?? `${m.chat_id}:${m.seq}`);
         try {
@@ -801,6 +802,19 @@ const bluechatboxPlugin = {
           if (!sid && creds.ownerUserId) return;
           if (m.is_mine || m.from_self) return;
           if (!group && m.sender?.is_agent) return;
+          const sealed = !group && !!e2eRef && await e2eRef.pairOn();
+          if (!group && e2eRef && !await e2eRef.inboundOk(m)) {
+            ctx.log?.warn?.(`bluechatbox: skipped an unencrypted message in an encrypted chat (${id})`);
+            const last = plainSkips.get(chatId) ?? 0;
+            if (Date.now() - last > 36e5) {
+              plainSkips.set(chatId, Date.now());
+              try {
+                await client.call("send_message", { chat_id: chatId, content: "A message here arrived without encryption, so I didn't read it. If it was yours (sent just before encryption was turned on), please send it again." });
+              } catch {
+              }
+            }
+            return;
+          }
           const fromOwner = !!creds.ownerUserId && sid === creds.ownerUserId;
           const senderName = String(m.sender?.name ?? (fromOwner ? creds.ownerName : "") ?? "someone") || "someone";
           const senderUser = String(m.sender?.username ?? "").replace(/^@/, "");
@@ -815,6 +829,10 @@ const bluechatboxPlugin = {
           const card = placeText(m);
           if (card) text = text ? `${text}
 ${card}` : card;
+          if (sealed) {
+            delete m.button_index;
+            if (!["move", "stay here"].includes(raw.replace(/\s+/g, " ").trim().toLowerCase())) delete m.answered_button;
+          }
           const answered = String(m.answered_button ?? "");
           if (answered && sc.saved().asks[answered]) {
             text = await sc.answerAsk(client, m, answered);
@@ -878,7 +896,7 @@ ${card}` : card;
             try {
               const rr = await client.call("read_messages", { chat_id: chatId, limit: 100 }, signal);
               const found = extractMessages(rr).find((x) => String(x.id) === String(replyId));
-              if (found) {
+              if (found && (!sealed || e2eRef.wasOpened(found))) {
                 const body = parseAttachments(String(found.content ?? "")).text.replace(/\s+/g, " ").trim();
                 const what = body ? body.length > 300 ? body.slice(0, 300) + "\u2026" : body : "a photo or file";
                 quote = `[Replying to ${found.author ?? "an earlier message"}: "${what}"]

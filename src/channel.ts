@@ -15,7 +15,7 @@ import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.3";
+const PLUGIN_VERSION = "0.9.4";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -598,7 +598,7 @@ export const bluechatboxPlugin: any = {
           // The owner set or cleared a side chat's description: keep it, and tell the agent once.
           const d: any = { ...(ev?.data ?? {}), ...(ev?.description !== undefined ? { description: ev.description } : {}), ...(ev?.description_e2e ? { description_e2e: ev.description_e2e } : {}) };
           // While the pair is encrypted only the encrypted copy counts (a plain one is dropped there).
-          await e2eRef?.openFields(d);
+          await e2eRef?.openFields(d, chatId);
           const text = String(d.description ?? "").trim();
           const c = sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false };
           c.description = text; sc.side.chats.set(chatId, c);
@@ -683,6 +683,7 @@ export const bluechatboxPlugin: any = {
         lanes.set(lane, next);
         void next.then(() => { if (lanes.get(lane) === next) lanes.delete(lane); });
       };
+      const plainSkips = new Map<string, number>();   // chat -> when we last said a plain message was skipped
       const handle = async (m: any) => {
               const id = String(m.id ?? m.message_id ?? `${m.chat_id}:${m.seq}`);
               try {
@@ -697,6 +698,18 @@ export const bluechatboxPlugin: any = {
               if (!sid && creds.ownerUserId) return;                   // unknown sender: never trust
               if (m.is_mine || m.from_self) return;                    // our own echoes
               if (!group && m.sender?.is_agent) return;                // other agents, outside groups
+              // In an encrypted chat with the owner, only a message that was decrypted from the encrypted group is
+              // acted on. A plain one there isn't the owner's word (whenever it was written), so it's skipped.
+              const sealed = !group && !!e2eRef && await e2eRef.pairOn();
+              if (!group && e2eRef && !(await e2eRef.inboundOk(m))) {
+                ctx.log?.warn?.(`bluechatbox: skipped an unencrypted message in an encrypted chat (${id})`);
+                const last = plainSkips.get(chatId) ?? 0;
+                if (Date.now() - last > 3600_000) {
+                  plainSkips.set(chatId, Date.now());
+                  try { await client.call("send_message", { chat_id: chatId, content: "A message here arrived without encryption, so I didn't read it. If it was yours (sent just before encryption was turned on), please send it again." }); } catch {}
+                }
+                return;
+              }
               const fromOwner = !!creds.ownerUserId && sid === creds.ownerUserId;
               const senderName = String(m.sender?.name ?? (fromOwner ? creds.ownerName : "") ?? "someone") || "someone";
               // "Tony (@redmetroid)": so the agent can @mention people by their username in groups.
@@ -708,6 +721,9 @@ export const bluechatboxPlugin: any = {
               const card = placeText(m);
               if (card) text = text ? `${text}\n${card}` : card;
               // The owner answered a "start a new chat?" question with a button.
+              // Which button was tapped travels outside the encryption. In an encrypted chat it counts only when
+              // the decrypted text is that button's own reply, and the choice is read from the text.
+              if (sealed) { delete m.button_index; if (!["move", "stay here"].includes(raw.replace(/\s+/g, " ").trim().toLowerCase())) delete m.answered_button; }
               const answered = String(m.answered_button ?? "");
               if (answered && sc.saved().asks[answered]) { text = await sc.answerAsk(client, m, answered); items = []; }
               if (!text && items.length === 0) return;
@@ -756,7 +772,7 @@ export const bluechatboxPlugin: any = {
                 try {
                   const rr: any = await client.call("read_messages", { chat_id: chatId, limit: 100 }, signal);
                   const found = extractMessages(rr).find((x: any) => String(x.id) === String(replyId));
-                  if (found) {
+                  if (found && (!sealed || e2eRef!.wasOpened(found))) {
                     const body = parseAttachments(String(found.content ?? "")).text.replace(/\s+/g, " ").trim();
                     const what = body ? (body.length > 300 ? body.slice(0, 300) + "…" : body) : "a photo or file";
                     quote = `[Replying to ${found.author ?? "an earlier message"}: "${what}"]\n`;
