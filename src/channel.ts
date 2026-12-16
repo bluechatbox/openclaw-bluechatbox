@@ -15,7 +15,7 @@ import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.2";
+const PLUGIN_VERSION = "0.9.3";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -454,7 +454,13 @@ export const bluechatboxPlugin: any = {
             if (!(await e.prepareResync())) { dbg("resync: not in the new group yet"); continue; }
             if (sc.side.on) {
               const jobs = await sc.collectJobs(); if (jobs) await client.call("report_scheduled_jobs", { jobs }, signal);
-              await sc.refreshChats(client, signal); await resendTitles();
+              // Switching on: titles this agent already held from before the switch are sent again encrypted.
+              // (Once encrypted, a plain title from the server no longer counts, so the list alone would lose them.)
+              const held = new Map<string, string>();
+              for (const [id, ch] of sc.side.chats) if (!ch?.is_main && ch?.title) held.set(id, String(ch.title));
+              await sc.refreshChats(client, signal);
+              if (it.on) for (const [id, ch] of sc.side.chats) if (!ch?.is_main && !ch?.title && !ch?.title_e2e && held.has(id)) ch.title = held.get(id);
+              await resendTitles();
             }
             for (const t of running.values()) if (t.card && !t.done && !t.stopped && !t.ended) await editCard(t, "running", true);
             await e.resyncDone(String(it.chat_id), it.since ? String(it.since) : undefined);
@@ -591,7 +597,8 @@ export const bluechatboxPlugin: any = {
         } else if (kind === "chat.description_changed" && chatId) {
           // The owner set or cleared a side chat's description: keep it, and tell the agent once.
           const d: any = { ...(ev?.data ?? {}), ...(ev?.description !== undefined ? { description: ev.description } : {}), ...(ev?.description_e2e ? { description_e2e: ev.description_e2e } : {}) };
-          if (d.description_e2e && !d.description) await e2eRef?.openFields(d);
+          // While the pair is encrypted only the encrypted copy counts (a plain one is dropped there).
+          await e2eRef?.openFields(d);
           const text = String(d.description ?? "").trim();
           const c = sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false };
           c.description = text; sc.side.chats.set(chatId, c);

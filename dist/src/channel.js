@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.2";
+const PLUGIN_VERSION = "0.9.3";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -491,7 +491,12 @@ const bluechatboxPlugin = {
             if (sc.side.on) {
               const jobs = await sc.collectJobs();
               if (jobs) await client.call("report_scheduled_jobs", { jobs }, signal);
+              const held = /* @__PURE__ */ new Map();
+              for (const [id, ch] of sc.side.chats) if (!ch?.is_main && ch?.title) held.set(id, String(ch.title));
               await sc.refreshChats(client, signal);
+              if (it.on) {
+                for (const [id, ch] of sc.side.chats) if (!ch?.is_main && !ch?.title && !ch?.title_e2e && held.has(id)) ch.title = held.get(id);
+              }
               await resendTitles();
             }
             for (const t of running.values()) if (t.card && !t.done && !t.stopped && !t.ended) await editCard(t, "running", true);
@@ -671,7 +676,7 @@ const bluechatboxPlugin = {
           if (!s.renamed.includes(chatId)) s.renamed.push(chatId);
         } else if (kind === "chat.description_changed" && chatId) {
           const d = { ...ev?.data ?? {}, ...ev?.description !== void 0 ? { description: ev.description } : {}, ...ev?.description_e2e ? { description_e2e: ev.description_e2e } : {} };
-          if (d.description_e2e && !d.description) await e2eRef?.openFields(d);
+          await e2eRef?.openFields(d);
           const text = String(d.description ?? "").trim();
           const c = sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false };
           c.description = text;
