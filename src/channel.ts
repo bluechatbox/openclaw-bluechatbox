@@ -15,7 +15,7 @@ import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.10";
+const PLUGIN_VERSION = "0.9.11";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -524,6 +524,9 @@ export const bluechatboxPlugin: any = {
           return;
         }
         if (!sc.isOwnerChat(x?.chat_id)) return;
+        // Reactions travel outside the encryption (the server sees them), so in an encrypted chat with the owner
+        // they don't reach the agent: the server could make them up.
+        if (e2eRef && await e2eRef.pairOn()) return;
         if (creds.ownerUserId && String(user.user_id ?? "") !== creds.ownerUserId) return;
         const S: any = systemEventSdk, R: any = routingSdk;
         if (typeof S.enqueueRoutedSystemEvent !== "function" || typeof R.resolveAgentRoute !== "function") return;
