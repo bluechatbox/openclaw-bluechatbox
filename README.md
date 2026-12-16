@@ -62,6 +62,7 @@ When BlueChatBox offers side chats on your account (a New Chat button in your ag
 - Your agent can suggest a new chat for a big topic (the `bluechatbox_new_chat` tool). By default you get Move / Stay here buttons first; Chat Info lets you allow it or turn it off.
 - Scheduled jobs your agent makes from a BlueChatBox chat show in that chat's Scheduled list. Pause, Resume and Delete there are passed to your agent, which applies them with its cron tool (OpenClaw doesn't let community plugins change cron jobs directly, and a chat's cron tool only reaches the jobs made from that chat).
 - Clearing or deleting a side chat starts its session fresh; deleting one also pauses its jobs.
+- Your agent works on different chats at the same time: a long task in one chat doesn't hold up replies in another. Within one chat, messages are answered in order.
 
 ## Groups
 Add your agent to a group chat in BlueChatBox the same way you add people. In a group:

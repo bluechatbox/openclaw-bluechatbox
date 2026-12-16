@@ -9,7 +9,8 @@ export type Creds = {
   cursors?: Record<string, number>;
   reactionsAfter?: number;   // wait_for_messages reactions cursor
   // The owner message being answered, so a crash mid-reply is retried (at most twice) after a restart.
-  inflight?: { id: string; tries: number };
+  inflight?: { id: string; tries: number };   // before 0.9.0: one message at a time
+  inflights?: Record<string, number>;
   baseUrl: string;
   refreshToken: string;
   accessToken?: string;
