@@ -495,9 +495,11 @@ export const bluechatboxPlugin: any = {
       // The side chats (their titles, Instructions and branch quotes) are fetched only now, with encryption set
       // up: in an encrypted chat they are decrypted and checked on the way in, never taken as the server sent them.
       try { if (sc.side.on) await sc.refreshChats(client, signal); } catch {}
-      const noteReaction = async (x: any) => {
+      const noteReaction = async (x: any, verified = false) => {
         const user = x?.user ?? {};
         if (!x?.message_id || !x?.emoji || user.is_agent) return;
+        // An emoji, nothing more: short, one line, no control characters.
+        if (typeof x.emoji !== "string" || x.emoji.length > 16 || /[\s\p{Cc}]/u.test(x.emoji)) return;
         // In a group: only reactions to the agent's own messages there, from anyone, so a busy group
         // doesn't fill its session with notes.
         const inGroupChat = !sc.isOwnerChat(x.chat_id) && gr.knownGroup(String(x.chat_id));
@@ -524,9 +526,10 @@ export const bluechatboxPlugin: any = {
           return;
         }
         if (!sc.isOwnerChat(x?.chat_id)) return;
-        // Reactions travel outside the encryption (the server sees them), so in an encrypted chat with the owner
-        // they don't reach the agent: the server could make them up.
-        if (e2eRef && await e2eRef.pairOn()) return;
+        // In an encrypted chat with the owner, a reaction counts only when the owner's device sent it encrypted
+        // ("owner.action" of kind "reaction"): the plain one could be made up by the server.
+        const sealedR = !!e2eRef && await e2eRef.pairOn();
+        if (sealedR && !verified) return;
         if (creds.ownerUserId && String(user.user_id ?? "") !== creds.ownerUserId) return;
         const S: any = systemEventSdk, R: any = routingSdk;
         if (typeof S.enqueueRoutedSystemEvent !== "function" || typeof R.resolveAgentRoute !== "function") return;
@@ -534,13 +537,14 @@ export const bluechatboxPlugin: any = {
         try {
           const rr: any = await client.call("read_messages", { chat_id: x.chat_id, limit: 100 }, signal);
           const found = extractMessages(rr).find((y: any) => String(y.id) === String(x.message_id));
-          if (found) {
-            own = !!found.is_ai;
+          if (found && sealedR && !e2eRef!.wasOpened(found)) { /* not decrypted here: no excerpt */ }
+          else if (found) {
+            own = sealedR ? e2eRef!.isOwn(found) : !!found.is_ai;
             const body = parseAttachments(String(found.content ?? "")).text.replace(/\s+/g, " ").trim();
             excerpt = body ? (body.length > 160 ? body.slice(0, 160) + "…" : body) : "a photo or file";
           }
         } catch {}
-        const who = user.name ?? creds.ownerName ?? "Your owner";
+        const who = (sealedR ? creds.ownerName : user.name ?? creds.ownerName) ?? "Your owner";
         const what = `${own ? "your" : "their"} message${excerpt ? ` "${excerpt}"` : ""}`;
         const text = x.action === "removed"
           ? `BlueChatBox reaction removed: ${who} took back ${x.emoji} on ${what}`
@@ -618,12 +622,19 @@ export const bluechatboxPlugin: any = {
       // What the owner does in the app (pause a scheduled job, stop a task, delete or clear a chat, change the
       // new-chats setting) reaches the agent as an event. In an encrypted chat with the owner, such an event
       // counts only when the owner's device sent it encrypted ("owner.action"): the plain one is ignored.
-      const OWNER_ACTIONS = ["job.pause", "job.resume", "job.delete", "task.stop", "chat.deleted", "chat.cleared", "settings.changed"];
+      const OWNER_ACTIONS = ["job.pause", "job.resume", "job.delete", "task.stop", "chat.deleted", "chat.cleared", "settings.changed", "reaction"];
       const onChatEvent = async (ev: any) => {
         const type = String(ev?.type ?? "");
         if (type === "owner.action") {
           const a = await e2eRef?.openAction(ev?.action_e2e);
           if (!a || !OWNER_ACTIONS.includes(String(a.kind))) { ctx.log?.warn?.("bluechatbox: an owner action that couldn't be verified was ignored"); return; }
+          if (a.kind === "reaction") {
+            // The owner's reaction, sent encrypted: which chat and message, the emoji, added or removed.
+            const rc = typeof a.chat === "string" && (a.chat === creds.ownerChatId || sc.isOwnerChat(a.chat)) ? a.chat : undefined;
+            if (!rc || typeof a.message_id !== "string" || typeof a.emoji !== "string") return;
+            return noteReaction({ chat_id: rc, message_id: a.message_id, emoji: a.emoji, action: a.action === "removed" ? "removed" : "added",
+              user: { user_id: creds.ownerUserId } }, true);
+          }
           const chat = typeof a.chat === "string" && sc.isOwnerChat(a.chat) && a.chat !== creds.ownerChatId ? a.chat : undefined;
           if ((a.kind === "chat.deleted" || a.kind === "chat.cleared") && !chat && a.chat !== creds.ownerChatId) return;
           // Only the fields each action has, taken from inside the encryption.

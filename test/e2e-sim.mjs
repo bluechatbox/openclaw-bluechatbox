@@ -541,6 +541,8 @@ check(ownerRead(srv.rows.at(-1)).text === "reply in the new group", "the owner r
   check(await e.openAction(act(good({ chat_id: "another-pair" }))) === null, "an action made for another pair is refused");
   check(await e.openAction(act({ chat_id: MAIN, text: "pause job j1", reply_to: null })) === null, "an ordinary message isn't an action");
   check(await e.openAction({ v: 2, epoch: 0, msg: "bm90IG1scw==" }) === null, "a forged action is refused");
+  const ra = await e.openAction(act(good({ action: { kind: "reaction", chat: MAIN, message_id: "m1", emoji: "👍", action: "added" } })));
+  check(ra?.kind === "reaction" && ra.emoji === "👍" && ra.message_id === "m1", "an owner's reaction sent encrypted opens like any owner action");
   check(await e.openAction(act({ ...good(), id: undefined })) === null, "an action without an id is refused");
 }
 // 4k. Only the owner turns encryption off (ClawScan on 0.9.0): the server saying "off" isn't enough.

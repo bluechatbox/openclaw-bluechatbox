@@ -809,6 +809,10 @@ ${token}` : token;
       return (this.knownOn.get(owner) ?? this.st?.on?.[owner] ?? savedOn(owner)) === true;
     }
   }
+  /** Whether this row's text is this agent's own message (from the copy it kept when sending). */
+  isOwn(m) {
+    return !!m && typeof m === "object" && this.ownRows.has(m);
+  }
   /** Whether this row's content was decrypted from the group. */
   wasOpened(m) {
     return !!m && typeof m === "object" && this.opened.has(m);

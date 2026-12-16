@@ -564,9 +564,10 @@ const bluechatboxPlugin = {
         if (sc.side.on) await sc.refreshChats(client, signal);
       } catch {
       }
-      const noteReaction = async (x) => {
+      const noteReaction = async (x, verified = false) => {
         const user = x?.user ?? {};
         if (!x?.message_id || !x?.emoji || user.is_agent) return;
+        if (typeof x.emoji !== "string" || x.emoji.length > 16 || /[\s\p{Cc}]/u.test(x.emoji)) return;
         const inGroupChat = !sc.isOwnerChat(x.chat_id) && gr.knownGroup(String(x.chat_id));
         if (inGroupChat) {
           if (!gr.sentHere(String(x.chat_id), String(x.message_id))) return;
@@ -593,7 +594,8 @@ const bluechatboxPlugin = {
           return;
         }
         if (!sc.isOwnerChat(x?.chat_id)) return;
-        if (e2eRef && await e2eRef.pairOn()) return;
+        const sealedR = !!e2eRef && await e2eRef.pairOn();
+        if (sealedR && !verified) return;
         if (creds.ownerUserId && String(user.user_id ?? "") !== creds.ownerUserId) return;
         const S = systemEventSdk, R = routingSdk;
         if (typeof S.enqueueRoutedSystemEvent !== "function" || typeof R.resolveAgentRoute !== "function") return;
@@ -601,14 +603,15 @@ const bluechatboxPlugin = {
         try {
           const rr = await client.call("read_messages", { chat_id: x.chat_id, limit: 100 }, signal);
           const found = extractMessages(rr).find((y) => String(y.id) === String(x.message_id));
-          if (found) {
-            own = !!found.is_ai;
+          if (found && sealedR && !e2eRef.wasOpened(found)) {
+          } else if (found) {
+            own = sealedR ? e2eRef.isOwn(found) : !!found.is_ai;
             const body = parseAttachments(String(found.content ?? "")).text.replace(/\s+/g, " ").trim();
             excerpt = body ? body.length > 160 ? body.slice(0, 160) + "\u2026" : body : "a photo or file";
           }
         } catch {
         }
-        const who = user.name ?? creds.ownerName ?? "Your owner";
+        const who = (sealedR ? creds.ownerName : user.name ?? creds.ownerName) ?? "Your owner";
         const what = `${own ? "your" : "their"} message${excerpt ? ` "${excerpt}"` : ""}`;
         const text = x.action === "removed" ? `BlueChatBox reaction removed: ${who} took back ${x.emoji} on ${what}` : `BlueChatBox reaction added: ${who} reacted ${x.emoji} to ${what}`;
         const route = sc.sessionKeyFor(ctx.cfg, x.chat_id);
@@ -701,7 +704,7 @@ const bluechatboxPlugin = {
           sc.side.jobsForce = true;
         }).catch((e) => ctx.log?.warn?.(`bluechatbox job change: ${e?.message ?? e}`));
       };
-      const OWNER_ACTIONS = ["job.pause", "job.resume", "job.delete", "task.stop", "chat.deleted", "chat.cleared", "settings.changed"];
+      const OWNER_ACTIONS = ["job.pause", "job.resume", "job.delete", "task.stop", "chat.deleted", "chat.cleared", "settings.changed", "reaction"];
       const onChatEvent = async (ev) => {
         const type = String(ev?.type ?? "");
         if (type === "owner.action") {
@@ -709,6 +712,17 @@ const bluechatboxPlugin = {
           if (!a || !OWNER_ACTIONS.includes(String(a.kind))) {
             ctx.log?.warn?.("bluechatbox: an owner action that couldn't be verified was ignored");
             return;
+          }
+          if (a.kind === "reaction") {
+            const rc = typeof a.chat === "string" && (a.chat === creds.ownerChatId || sc.isOwnerChat(a.chat)) ? a.chat : void 0;
+            if (!rc || typeof a.message_id !== "string" || typeof a.emoji !== "string") return;
+            return noteReaction({
+              chat_id: rc,
+              message_id: a.message_id,
+              emoji: a.emoji,
+              action: a.action === "removed" ? "removed" : "added",
+              user: { user_id: creds.ownerUserId }
+            }, true);
           }
           const chat = typeof a.chat === "string" && sc.isOwnerChat(a.chat) && a.chat !== creds.ownerChatId ? a.chat : void 0;
           if ((a.kind === "chat.deleted" || a.kind === "chat.cleared") && !chat && a.chat !== creds.ownerChatId) return;
