@@ -576,14 +576,14 @@ export class E2e {
     const need: typeof items = [];
     for (const it of items) {
       const p = this.plain.get(keyOf(String(it.o.id ?? it.o.message_id), it.o.e2e.msg));
-      if (p) this.show(it.o, p); else need.push(it);
+      if (p) this.show(it.o, p, it.chat); else need.push(it);
     }
     if (!need.length) return;
     need.sort((a, b) => (a.o.seq ?? 0) - (b.o.seq ?? 0));
     const byMain = new Map<string, typeof items>();
     for (const it of need) {
       const s = await this.state(it.chat).catch(() => null);
-      if (!s?.group_chat_id) { this.show(it.o, { chat_id: it.chat, text: null, failed: "unreadable", at: Date.now() }); continue; }
+      if (!s?.group_chat_id) { this.show(it.o, { chat_id: it.chat, text: null, failed: "unreadable", at: Date.now() }, it.chat); continue; }
       byMain.set(s.group_chat_id, [...(byMain.get(s.group_chat_id) ?? []), it]);
     }
     await this.run(async () => {
@@ -596,7 +596,7 @@ export class E2e {
         for (const { o, chat } of list) {
           const id = String(o.id ?? o.message_id), key = keyOf(id, o.e2e.msg);
           const known = this.plain.get(key);      // decrypted while we waited for the lock
-          if (known) { this.show(o, known); continue; }
+          if (known) { this.show(o, known, chat); continue; }
           let p: Plain;
           try {
             if (!inGroup) throw new Error("not in group");
@@ -612,7 +612,7 @@ export class E2e {
               ? (body.attachments as Att[]).filter(a => a && files.includes(String(a.id)) && a.key && a.nonce && a.sha256)
               : [];
             // An encrypted edit carries only the new text: the post keeps its files.
-            if (!atts.length) for (const [k, v] of this.plain) if (k.startsWith(`${id}:`) && v.attachments?.length) { atts = v.attachments; break; }
+            if (!atts.length) for (const [k, v] of this.plain) if (k.startsWith(`${id}:`) && v.chat_id === chat && v.attachments?.length) { atts = v.attachments; break; }
             const extra: Record<string, unknown> = {};
             for (const k of ["location", "meeting_point", "contact"]) if (body[k] !== undefined) extra[k] = body[k];
             // A poll: the question and options are inside; when it ends comes from the clear poll_e2e. A poll whose
@@ -625,16 +625,19 @@ export class E2e {
           } catch {
             const joined = this.st.joined[main];
             p = { chat_id: chat, text: null, at: Date.now(), failed: joined === undefined || Number(o.e2e.epoch) < joined ? "before_device" : "unreadable" };
-            if (hiccup) { p.failed = "unreadable"; this.show(o, p); continue; }
+            if (hiccup) { p.failed = "unreadable"; this.show(o, p, chat); continue; }
           }
           this.keep(key, p);
-          this.show(o, p);
+          this.show(o, p, chat);
         }
       }
     });
   }
 
-  private show(o: any, p: Plain) {
+  private show(o: any, p: Plain, chat: string) {
+    // A remembered copy counts only in the chat it was decrypted in: the same row turning up in another chat
+    // gets the "can't read this" line, never that chat's text.
+    if (p.chat_id !== chat) p = { chat_id: chat, text: null, failed: "unreadable", at: Date.now() };
     o.content = p.text ?? (p.failed === "before_device" ? "🔒 Sent before this agent was added to the encrypted chat" : PLACEHOLDER);
     // Files become the usual tokens (media.ts parses them), with stand-in links that hooks.e2eFile serves.
     for (const a of p.attachments ?? []) {
@@ -1071,6 +1074,7 @@ export class E2e {
       const seqs = msgs.map(m => Number(m.seq)).filter(Number.isFinite);
       for (const m of [...msgs].sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0))) {
         if (m.deleted || m.deleted_at) continue;
+        if (!this.opened.has(m)) continue;          // only what was decrypted here; never a plain row in an encrypted chat
         const text = String(m.content ?? "").toLowerCase();
         if (words.every(w => text.includes(w))) results.push(m);
         if (results.length >= limit) break;
@@ -1079,6 +1083,33 @@ export class E2e {
       before = Math.min(...seqs);
     }
     return { results, searched_on_this_computer: true };
+  }
+
+  /** Set by the channel: whether a chat is one of the owner's chats with this agent (the main chat or a side chat). */
+  isPairChat: (chatId: string) => boolean = (chatId) => chatId === this.creds.ownerChatId;
+  /** Message rows of an encrypted chat with the owner, as returned to the plugin: only rows decrypted here (or
+   *  our own "can't read this" line in their place) keep their content. In history (read_messages) any other
+   *  row is left out, and so is a row that names another chat than the one asked for. In the live feed
+   *  (wait_for_messages) it stays, so the reader moves past it, but emptied of everything the server wrote. */
+  private async sealRows(tool: string, r: any, asked?: string): Promise<void> {
+    const rows: any[] | undefined = Array.isArray(r?.messages) ? r.messages : Array.isArray(r) ? r : undefined;
+    if (!rows?.length || !this.creds.ownerChatId) return;
+    const history = tool === "read_messages";
+    let on: boolean | undefined;
+    const keep: any[] = [];
+    for (const m of rows) {
+      if (!m || typeof m !== "object") { keep.push(m); continue; }
+      const chat = typeof m.chat_id === "string" ? m.chat_id : asked;
+      if (history && asked && typeof m.chat_id === "string" && m.chat_id !== asked) continue;
+      if (!chat || !this.isPairChat(chat) || this.shown.has(m)) { keep.push(m); continue; }
+      on ??= await this.pairOn();
+      if (!on) { keep.push(m); continue; }
+      if (history) continue;
+      for (const k of Object.keys(m)) if (!["id", "message_id", "chat_id", "seq", "created_at", "sender", "user_id", "sender_id", "is_mine", "from_self", "side_chat", "chat_kind"].includes(k)) delete m[k];
+      m.content = "";
+      keep.push(m);
+    }
+    if (Array.isArray(r?.messages)) r.messages = keep; else if (Array.isArray(r)) r.splice(0, r.length, ...keep);
   }
 
   private static refused(e: any) { return /end-to-end encrypted/i.test(String(e?.message ?? e)); }
@@ -1100,6 +1131,7 @@ export class E2e {
         };
         drop([r?.chat_events, r?.chats]);
       }
+      if (tool === "read_messages" || tool === "wait_for_messages") await this.sealRows(tool, r, args?.chat_id);
       return r;
     }
     const chat = String(args?.chat_id ?? this.creds.ownerChatId);   // edits, new side chats and jobs follow the owner's switch
@@ -1173,6 +1205,7 @@ export class E2e {
       const r = await c.callRaw(tool, args, signal);
       try { await this.decryptResult(r, args?.chat_id); await this.decryptTitles(r); }
       catch (e: any) { this.log.warn?.(`bluechatbox e2e: couldn't decrypt: ${e?.message ?? e}`); }
+      finally { if (tool !== "list_owner_chats") await this.sealRows(tool, r, args?.chat_id); }   // also when decrypting failed
       return r;
     }
     return c.callRaw(tool, args, signal);

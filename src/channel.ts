@@ -15,7 +15,7 @@ import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.7";
+const PLUGIN_VERSION = "0.9.8";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -489,7 +489,7 @@ export const bluechatboxPlugin: any = {
         const found = extractMessages(rr).find((x: any) => String(x.id) === mid);
         return found && e2eRef?.wasOpened(found) ? parseAttachments(String(found.content ?? "")).text.replace(/\s+/g, " ").trim() : undefined;
       };
-      try { const e2e = new E2e(client, creds, ctx.log); e2eRef = e2e; e2e.onChange = () => { sc.side.jobsForce = true; }; e2e.onDevicesAdded = () => { sc.side.jobsForce = true; void resendTitles(); }; e2e.onReady = () => { void sc.refreshChats(client, signal).catch(() => {}); void resync(); }; await e2e.start(signal); void resync(); } catch (e: any) { ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); }
+      try { const e2e = new E2e(client, creds, ctx.log); e2eRef = e2e; e2e.isPairChat = (id) => id === creds.ownerChatId || sc.isOwnerChat(id); e2e.onChange = () => { sc.side.jobsForce = true; }; e2e.onDevicesAdded = () => { sc.side.jobsForce = true; void resendTitles(); }; e2e.onReady = () => { void sc.refreshChats(client, signal).catch(() => {}); void resync(); }; await e2e.start(signal); void resync(); } catch (e: any) { ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); }
       // The side chats (their titles, Instructions and branch quotes) are fetched only now, with encryption set
       // up: in an encrypted chat they are decrypted and checked on the way in, never taken as the server sent them.
       try { if (sc.side.on) await sc.refreshChats(client, signal); } catch {}

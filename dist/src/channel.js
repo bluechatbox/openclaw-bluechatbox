@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.7";
+const PLUGIN_VERSION = "0.9.8";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -536,6 +536,7 @@ const bluechatboxPlugin = {
       try {
         const e2e = new E2e(client, creds, ctx.log);
         e2eRef = e2e;
+        e2e.isPairChat = (id) => id === creds.ownerChatId || sc.isOwnerChat(id);
         e2e.onChange = () => {
           sc.side.jobsForce = true;
         };
