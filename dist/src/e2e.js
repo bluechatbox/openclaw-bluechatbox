@@ -756,6 +756,40 @@ ${token}` : token;
   // rows whose content was decrypted here
   shown = /* @__PURE__ */ new WeakSet();
   // …or replaced by our own "can't read this" line
+  /** An owner action (pause a scheduled job, stop a task, delete a chat…) that the owner's device sent
+   *  encrypted in the pair's group. Returns the action when it is genuine, current and new; otherwise null.
+   *  Checked: it decrypts as a message of this pair's group, names this pair, carries the current encryption
+   *  generation, was made in the last 24 hours, and its id hasn't been carried out before (ids are kept on disk). */
+  async openAction(blob) {
+    const owner = this.creds.ownerChatId;
+    if (!owner || !this.active || typeof blob?.msg !== "string") return null;
+    const s = await this.state(owner).catch(() => null);
+    const main = s?.group_chat_id;
+    if (!s?.on || !main) return null;
+    return this.run(async () => {
+      await this.load();
+      try {
+        if (!await this.sync(main, false)) return null;
+        const g = gid(main);
+        if (Number(blob.epoch) > Number(this.device.epoch(g))) await this.sync(main, false, true);
+        const got = this.device.process(g, unb64(blob.msg));
+        if (got.kind !== "app" || !got.plaintext) return null;
+        const body = JSON.parse(dec.decode(got.plaintext));
+        const a = body?.action, now = Date.now();
+        if (body?.chat_id !== main || !a || typeof a !== "object" || typeof a.kind !== "string") return null;
+        if (typeof body.gen !== "number" || body.gen !== Number(s.generation ?? 0)) return null;
+        if (typeof body.id !== "string" || !body.id || typeof body.at !== "number") return null;
+        if (body.at < now - 864e5 || body.at > now + 6e5) return null;
+        const seen = this.st.acts ??= {};
+        for (const [k, v] of Object.entries(seen)) if (now - Number(v) > 1728e5) delete seen[k];
+        if (seen[body.id]) return null;
+        seen[body.id] = now;
+        return a;
+      } catch {
+        return null;
+      }
+    });
+  }
   /** Whether the pair is encrypted as far as this computer knows (a fresh answer when the server gives one;
    *  the server saying "off" without the owner's signed notice still counts as encrypted). */
   async pairOn(fresh = false) {

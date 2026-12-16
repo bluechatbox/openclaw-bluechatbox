@@ -106,16 +106,33 @@ async function refreshChats(client, signal) {
   for (const c of r?.chats ?? []) if (c?.chat_id) chats.set(String(c.chat_id), c);
   side.chats = chats;
   const s = saved();
-  for (const [id, c] of chats) noteBranch(id, c?.branched_from);
+  for (const [id, c] of chats) await noteBranch(id, c?.branched_from);
   for (const id of Object.keys(s.context)) if (!chats.has(id)) delete s.context[id];
   persist();
 }
-function noteBranch(chatId, b) {
+const branchHooks = {
+  sealed: async () => false,
+  quote: async () => void 0
+};
+async function noteBranch(chatId, b) {
   const s = saved();
   if (!b || typeof b !== "object" || s.contextDone.includes(chatId) || s.context[chatId]) return;
-  const quote = cut(String(b.quote ?? ""), 800);
-  if (!quote) return;
-  const who = String(b.author ?? "").trim();
+  let quote = cut(String(b.quote ?? ""), 800);
+  let who = String(b.author ?? "").trim().slice(0, 40);
+  let sealed = true;
+  try {
+    sealed = await branchHooks.sealed();
+  } catch {
+  }
+  if (sealed) {
+    who = "";
+    try {
+      quote = cut(String(await branchHooks.quote(b) ?? ""), 800);
+    } catch {
+      quote = "";
+    }
+  }
+  if (!quote || s.context[chatId]) return;
   s.context[chatId] = `[New chat, continued from this message${who ? ` by ${who}` : ""} in another chat with your owner: "${quote}"]`;
 }
 function takeContext(chatId) {
@@ -327,6 +344,7 @@ export {
   ID,
   answerAsk,
   autoTitle,
+  branchHooks,
   chatFromSessionKey,
   chatTitle,
   collectJobs,

@@ -474,6 +474,24 @@ check(ownerRead(srv.rows.at(-1)).text === "reply in the new group", "the owner r
   srv.stateFail = false; srv.on = true;
 }
 
+// 4j2. Owner actions count only when the owner's device sent them encrypted (ClawScan on 0.9.4).
+{
+  ownerSync();
+  const act = (body) => ({ v: 2, epoch: Number(web.epoch(g)), msg: b64(web.encrypt(g, enc.encode(JSON.stringify(body)))) });
+  const good = (o = {}) => ({ chat_id: MAIN, action: { kind: "job.pause", job_id: "j1" }, gen: srv.gen ?? 0, id: `act-${Math.random()}`, at: Date.now(), ...o });
+  const first = act(good());
+  const a1 = await e.openAction(first);
+  check(a1?.kind === "job.pause" && a1.job_id === "j1", "an owner action sent encrypted by the owner's device is accepted");
+  check(await e.openAction(first) === null, "the same action played again is refused");
+  const sameId = good(); await e.openAction(act(sameId));
+  check(await e.openAction(act({ ...sameId, action: { kind: "job.delete", job_id: "j1" } })) === null, "a new action reusing an id is refused");
+  check(await e.openAction(act(good({ gen: (srv.gen ?? 0) + 1 }))) === null, "an action from another encryption generation is refused");
+  check(await e.openAction(act(good({ at: Date.now() - 2 * 86400000 }))) === null, "an action older than a day is refused");
+  check(await e.openAction(act(good({ chat_id: "another-pair" }))) === null, "an action made for another pair is refused");
+  check(await e.openAction(act({ chat_id: MAIN, text: "pause job j1", reply_to: null })) === null, "an ordinary message isn't an action");
+  check(await e.openAction({ v: 2, epoch: 0, msg: "bm90IG1scw==" }) === null, "a forged action is refused");
+  check(await e.openAction(act({ ...good(), id: undefined })) === null, "an action without an id is refused");
+}
 // 4k. Only the owner turns encryption off (ClawScan on 0.9.0): the server saying "off" isn't enough.
 {
   const held = async (what, fn) => { let m = ""; try { await fn(); } catch (x) { m = String(x?.message); } check(/signed confirmation/.test(m), what); };

@@ -40,7 +40,9 @@ type Saved = { user_id: string; device_id: string; joined: Record<string, number
   // local accept-off command) takes a pair out; the server saying "off" does not.
   need?: Record<string, number>;
   // revs: the newest revision accepted per side chat and field ("<chat>:description"), so an older one can't be put back.
-  revs?: Record<string, number> };
+  revs?: Record<string, number>;
+  // acts: ids of owner actions already carried out (id -> when), so one can't be played again.
+  acts?: Record<string, number> };
 // A file inside an encrypted message (protocol: AES-256-GCM per file, key in the MLS message).
 type Att = { id: string; kind?: string; name?: string; mime?: string; size?: number; key: string; nonce: string; sha256: string; width?: number; height?: number; duration_ms?: number | null; view_once?: boolean };
 // extra: the body's cards (poll, location, meeting_point, contact), shown as if they were in the payload.
@@ -652,6 +654,39 @@ export class E2e {
   }
   private opened = new WeakSet<object>();   // rows whose content was decrypted here
   private shown = new WeakSet<object>();    // …or replaced by our own "can't read this" line
+
+  /** An owner action (pause a scheduled job, stop a task, delete a chat…) that the owner's device sent
+   *  encrypted in the pair's group. Returns the action when it is genuine, current and new; otherwise null.
+   *  Checked: it decrypts as a message of this pair's group, names this pair, carries the current encryption
+   *  generation, was made in the last 24 hours, and its id hasn't been carried out before (ids are kept on disk). */
+  async openAction(blob: any): Promise<Record<string, any> | null> {
+    const owner = this.creds.ownerChatId;
+    if (!owner || !this.active || typeof blob?.msg !== "string") return null;
+    const s = await this.state(owner).catch(() => null);
+    const main = s?.group_chat_id;
+    if (!s?.on || !main) return null;
+    return this.run(async () => {
+      await this.load();
+      try {
+        if (!(await this.sync(main, false))) return null;
+        const g = gid(main);
+        if (Number(blob.epoch) > Number(this.device.epoch(g))) await this.sync(main, false, true);
+        const got = this.device.process(g, unb64(blob.msg));
+        if (got.kind !== "app" || !got.plaintext) return null;
+        const body = JSON.parse(dec.decode(got.plaintext));
+        const a = body?.action, now = Date.now();
+        if (body?.chat_id !== main || !a || typeof a !== "object" || typeof a.kind !== "string") return null;
+        if (typeof body.gen !== "number" || body.gen !== Number(s.generation ?? 0)) return null;
+        if (typeof body.id !== "string" || !body.id || typeof body.at !== "number") return null;
+        if (body.at < now - 86_400_000 || body.at > now + 600_000) return null;
+        const seen = (this.st.acts ??= {});
+        for (const [k, v] of Object.entries(seen)) if (now - Number(v) > 172_800_000) delete seen[k];
+        if (seen[body.id]) return null;
+        seen[body.id] = now;
+        return a as Record<string, any>;
+      } catch { return null; }
+    });
+  }
 
   /** Whether the pair is encrypted as far as this computer knows (a fresh answer when the server gives one;
    *  the server saying "off" without the owner's signed notice still counts as encrypted). */

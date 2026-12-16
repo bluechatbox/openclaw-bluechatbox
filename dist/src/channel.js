@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.4";
+const PLUGIN_VERSION = "0.9.5";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -510,6 +510,14 @@ const bluechatboxPlugin = {
           resyncBusy = false;
         }
       };
+      sc.branchHooks.sealed = async () => !!e2eRef && await e2eRef.pairOn();
+      sc.branchHooks.quote = async (b) => {
+        const from = String(b?.chat_id ?? ""), mid = String(b?.message_id ?? "");
+        if (!from || !mid || !(from === creds.ownerChatId || sc.isOwnerChat(from))) return void 0;
+        const rr = await client.call("read_messages", { chat_id: from, limit: 100 }, signal);
+        const found = extractMessages(rr).find((x) => String(x.id) === mid);
+        return found && e2eRef?.wasOpened(found) ? parseAttachments(String(found.content ?? "")).text.replace(/\s+/g, " ").trim() : void 0;
+      };
       try {
         const e2e = new E2e(client, creds, ctx.log);
         e2eRef = e2e;
@@ -661,14 +669,40 @@ const bluechatboxPlugin = {
           sc.side.jobsForce = true;
         }).catch((e) => ctx.log?.warn?.(`bluechatbox job change: ${e?.message ?? e}`));
       };
+      const OWNER_ACTIONS = ["job.pause", "job.resume", "job.delete", "task.stop", "chat.deleted", "chat.cleared", "settings.changed"];
       const onChatEvent = async (ev) => {
+        const type = String(ev?.type ?? "");
+        if (type === "owner.action") {
+          const a = await e2eRef?.openAction(ev?.action_e2e);
+          if (!a || !OWNER_ACTIONS.includes(String(a.kind))) {
+            ctx.log?.warn?.("bluechatbox: an owner action that couldn't be verified was ignored");
+            return;
+          }
+          const chat = typeof a.chat === "string" && sc.isOwnerChat(a.chat) && a.chat !== creds.ownerChatId ? a.chat : void 0;
+          if ((a.kind === "chat.deleted" || a.kind === "chat.cleared") && !chat && a.chat !== creds.ownerChatId) return;
+          return applyChatEvent({
+            type: a.kind,
+            ...a.kind === "chat.deleted" ? { chat_id: chat } : a.kind === "chat.cleared" ? { chat_id: chat ?? creds.ownerChatId } : {},
+            ...typeof a.job_id === "string" ? { job_id: a.job_id } : {},
+            ...typeof a.move_to_chat_id === "string" ? { move_to_chat_id: a.move_to_chat_id } : {},
+            ...typeof a.message_id === "string" ? { message_id: a.message_id } : {},
+            ...typeof a.new_chats === "string" ? { new_chats: a.new_chats } : {}
+          });
+        }
+        if (OWNER_ACTIONS.includes(type) && e2eRef && await e2eRef.pairOn()) {
+          dbg(`ignored a plain ${type} event in an encrypted chat`);
+          return;
+        }
+        return applyChatEvent(ev);
+      };
+      const applyChatEvent = async (ev) => {
         if (gr.onEvent(ev)) return;
         const kind = String(ev?.type ?? "");
         const chatId = String(ev?.chat_id ?? "");
         const s = sc.saved();
         if (kind === "chat.created" && chatId) {
           sc.side.chats.set(chatId, { chat_id: chatId, is_main: false, title: ev.title ?? "", created_by: ev.created_by, branched_from: ev.branched_from });
-          sc.noteBranch(chatId, ev.branched_from);
+          await sc.noteBranch(chatId, ev.branched_from);
         } else if (kind === "chat.renamed" && chatId) {
           const c = sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false };
           c.title = ev.title ?? "";
