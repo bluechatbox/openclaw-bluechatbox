@@ -244,9 +244,8 @@ export class E2e {
   }
 
   private tick(signal?: AbortSignal) {
-    // Keep the member list current while the gateway runs: the agent is usually the member that's
-    // online, so a new owner device (new browser, phone) gets in within a minute. Key packages are
-    // topped up every 10 minutes.
+    // Keep up with the owner's commits while the gateway runs (their apps add and remove devices), and top
+    // up key packages every 10 minutes.
     (async () => {
       let ticks = 0;
       while (!signal?.aborted) {
@@ -381,9 +380,8 @@ export class E2e {
 
   // ---- group ---------------------------------------------------------------------------------
 
-  /** Brings the group up to date: joins from a waiting welcome, applies the commits we missed and
-   *  (while encryption is on) adds the owner's and our devices that should be in and removes ones
-   *  that are gone. Creates the group if nobody has yet. False if we're not in it yet. */
+  /** Brings the group up to date: joins from a waiting welcome and applies the commits we missed.
+   *  False if we're not in it yet (the owner's app lets this install in). */
   private async sync(main: string, on: boolean, force = false): Promise<boolean> {
     const d = this.device, g = gid(main), now = Date.now();
     // Step 0: a new generation means the owner started the group afresh; drop our old copy.
@@ -411,10 +409,12 @@ export class E2e {
       }
       break;
     }
-    if (on && (force || now - last.roster > 60_000)) {
-      await this.reconcile(main);
-      last.roster = now;
-    }
+    // Who is in the group is the owner's to decide: their apps add and remove devices. This install only
+    // follows their commits, so nothing the server lists can put a device into the encrypted chat from here.
+    // New devices can't read titles encrypted before they joined: let the channel send them again.
+    const size = d.members(g).length, before = this.groupSize.get(main);
+    this.groupSize.set(main, size);
+    if (on && before !== undefined && size > before) { try { this.onDevicesAdded?.(); } catch {} }
     this.synced.set(main, last);
     return true;
   }
@@ -425,6 +425,7 @@ export class E2e {
   // owner's notice: an MLS message from one of their devices, in the pair's group, saying this
   // generation is turned off. Without it the pair is still treated as encrypted (held), and since the
   // server no longer takes encrypted posts, nothing is sent at all.
+  private groupSize = new Map<string, number>();   // members last seen per group (to notice new devices)
   private heldLogged = new Set<string>();
   private badNotices = new Set<string>();
 
@@ -486,7 +487,7 @@ export class E2e {
     return done("signed by the owner's device");
   }
 
-  /** In the group: joined from a waiting welcome, or created by us if nobody has yet. */
+  /** In the group: already, or joined from a waiting welcome. */
   private async joinOrCreate(main: string, on: boolean): Promise<boolean> {
     const d = this.device, g = gid(main);
     if (!d.hasGroup(g)) {
@@ -498,15 +499,9 @@ export class E2e {
         try { await this.e2e("ack_welcome", { id: w.id }); } catch {}
       }
     }
-    if (!d.hasGroup(g)) {
-      const r: any = await this.e2e("epoch", { chat_id: main });
-      const epoch = Number(r?.epoch ?? r ?? 0);
-      if (epoch > 0 || !on) return false;          // someone else made it: we wait to be added
-      d.createGroup(g);
-      this.st.joined[main] = 0;
-      (this.st.created ??= {})[main] = true;
-    }
-    return true;
+    // Not in it: the owner's app creates the group and lets this install in. The plugin never starts a
+    // group or decides who is in one (see sync).
+    return d.hasGroup(g);
   }
 
   /** A group we created ourselves that another member's group won over (both started it at once,
@@ -537,54 +532,6 @@ export class E2e {
         delete this.st.created?.[main];  // someone else's commit applied: it's the real group
       }
       if (commits.length < 500) return true;
-    }
-  }
-
-  private async reconcile(main: string) {
-    const d = this.device, g = gid(main);
-    const owner = this.creds.ownerUserId;
-    if (!owner) return;
-    const want: { user: string; device: string }[] = [];
-    for (const u of [owner, this.st.user_id]) {
-      const r: any = await this.e2e("devices", { user_id: u });
-      for (const x of r?.devices ?? []) want.push({ user: u, device: x.device_id });
-    }
-    const idOf = (m: { user: string; device: string }) => `${m.user}/${m.device}`;
-    const me = `${this.st.user_id}/${this.st.device_id}`;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const have = new Set<string>(d.members(g));
-      const wantIds = new Set(want.map(idOf));
-      const missing = want.filter(m => !have.has(idOf(m)));
-      const gone = [...have].filter(id => !wantIds.has(id) && id !== me);
-      if (!missing.length && !gone.length) return;
-      const adds: { m: { user: string; device: string }; kp: Uint8Array }[] = [];
-      for (const m of missing) {
-        try {
-          const r: any = await this.e2e("claim_key_package", { user_id: m.user, device_id: m.device });
-          adds.push({ m, kp: unb64(String(r?.key_package ?? r)) });
-        } catch { /* that device has no key package left: it's added once it publishes more */ }
-      }
-      if (!adds.length && !gone.length) return;
-      const epoch = Number(d.epoch(g));
-      const c = d.changeMembers(g, adds.map(a => a.kp), gone.map(id => enc.encode(id)));
-      const welcome = c.welcome ? b64(c.welcome) : null;
-      try {
-        await this.e2e("submit_commit", {
-          chat_id: main, device_id: this.st.device_id, epoch, commit: b64(c.commit),
-          ...(welcome ? { welcomes: adds.map(a => ({ user_id: a.m.user, device_id: a.m.device, welcome })) } : {}),
-        });
-        d.applyPendingCommit(g);
-        delete this.st.created?.[main];
-        if (adds.length || gone.length) this.log.info?.(`bluechatbox e2e: ${adds.length} device(s) added, ${gone.length} removed`);
-        // New devices can't read titles encrypted before they joined: let the channel send them again.
-        if (adds.length) { try { this.onDevicesAdded?.(); } catch {} }
-        return;
-      } catch (e: any) {
-        d.clearPendingCommit(g);
-        if (!String(e?.message ?? e).includes("mls_epoch_conflict")) throw e;
-        // Someone else committed first: take theirs, try again (unless our own group lost the race).
-        if (!(await this.applyCommits(main))) return;
-      }
     }
   }
 

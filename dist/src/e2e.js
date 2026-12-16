@@ -434,9 +434,8 @@ class E2e {
     });
   }
   // ---- group ---------------------------------------------------------------------------------
-  /** Brings the group up to date: joins from a waiting welcome, applies the commits we missed and
-   *  (while encryption is on) adds the owner's and our devices that should be in and removes ones
-   *  that are gone. Creates the group if nobody has yet. False if we're not in it yet. */
+  /** Brings the group up to date: joins from a waiting welcome and applies the commits we missed.
+   *  False if we're not in it yet (the owner's app lets this install in). */
   async sync(main, on, force = false) {
     const d = this.device, g = gid(main), now = Date.now();
     const st = await this.state(main).catch(() => null);
@@ -465,9 +464,13 @@ class E2e {
       }
       break;
     }
-    if (on && (force || now - last.roster > 6e4)) {
-      await this.reconcile(main);
-      last.roster = now;
+    const size = d.members(g).length, before = this.groupSize.get(main);
+    this.groupSize.set(main, size);
+    if (on && before !== void 0 && size > before) {
+      try {
+        this.onDevicesAdded?.();
+      } catch {
+      }
     }
     this.synced.set(main, last);
     return true;
@@ -478,6 +481,8 @@ class E2e {
   // owner's notice: an MLS message from one of their devices, in the pair's group, saying this
   // generation is turned off. Without it the pair is still treated as encrypted (held), and since the
   // server no longer takes encrypted posts, nothing is sent at all.
+  groupSize = /* @__PURE__ */ new Map();
+  // members last seen per group (to notice new devices)
   heldLogged = /* @__PURE__ */ new Set();
   badNotices = /* @__PURE__ */ new Set();
   needOf(main) {
@@ -557,7 +562,7 @@ class E2e {
     }
     return done("signed by the owner's device");
   }
-  /** In the group: joined from a waiting welcome, or created by us if nobody has yet. */
+  /** In the group: already, or joined from a waiting welcome. */
   async joinOrCreate(main, on) {
     const d = this.device, g = gid(main);
     if (!d.hasGroup(g)) {
@@ -575,15 +580,7 @@ class E2e {
         }
       }
     }
-    if (!d.hasGroup(g)) {
-      const r = await this.e2e("epoch", { chat_id: main });
-      const epoch = Number(r?.epoch ?? r ?? 0);
-      if (epoch > 0 || !on) return false;
-      d.createGroup(g);
-      this.st.joined[main] = 0;
-      (this.st.created ??= {})[main] = true;
-    }
-    return true;
+    return d.hasGroup(g);
   }
   /** A group we created ourselves that another member's group won over (both started it at once,
    *  right after the owner switched encryption on): drop ours. True if dropped. */
@@ -616,60 +613,6 @@ class E2e {
         delete this.st.created?.[main];
       }
       if (commits.length < 500) return true;
-    }
-  }
-  async reconcile(main) {
-    const d = this.device, g = gid(main);
-    const owner = this.creds.ownerUserId;
-    if (!owner) return;
-    const want = [];
-    for (const u of [owner, this.st.user_id]) {
-      const r = await this.e2e("devices", { user_id: u });
-      for (const x of r?.devices ?? []) want.push({ user: u, device: x.device_id });
-    }
-    const idOf = (m) => `${m.user}/${m.device}`;
-    const me = `${this.st.user_id}/${this.st.device_id}`;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const have = new Set(d.members(g));
-      const wantIds = new Set(want.map(idOf));
-      const missing = want.filter((m) => !have.has(idOf(m)));
-      const gone = [...have].filter((id) => !wantIds.has(id) && id !== me);
-      if (!missing.length && !gone.length) return;
-      const adds = [];
-      for (const m of missing) {
-        try {
-          const r = await this.e2e("claim_key_package", { user_id: m.user, device_id: m.device });
-          adds.push({ m, kp: unb64(String(r?.key_package ?? r)) });
-        } catch {
-        }
-      }
-      if (!adds.length && !gone.length) return;
-      const epoch = Number(d.epoch(g));
-      const c = d.changeMembers(g, adds.map((a) => a.kp), gone.map((id) => enc.encode(id)));
-      const welcome = c.welcome ? b64(c.welcome) : null;
-      try {
-        await this.e2e("submit_commit", {
-          chat_id: main,
-          device_id: this.st.device_id,
-          epoch,
-          commit: b64(c.commit),
-          ...welcome ? { welcomes: adds.map((a) => ({ user_id: a.m.user, device_id: a.m.device, welcome })) } : {}
-        });
-        d.applyPendingCommit(g);
-        delete this.st.created?.[main];
-        if (adds.length || gone.length) this.log.info?.(`bluechatbox e2e: ${adds.length} device(s) added, ${gone.length} removed`);
-        if (adds.length) {
-          try {
-            this.onDevicesAdded?.();
-          } catch {
-          }
-        }
-        return;
-      } catch (e) {
-        d.clearPendingCommit(g);
-        if (!String(e?.message ?? e).includes("mls_epoch_conflict")) throw e;
-        if (!await this.applyCommits(main)) return;
-      }
     }
   }
   // ---- messages ------------------------------------------------------------------------------

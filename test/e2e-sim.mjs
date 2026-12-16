@@ -278,18 +278,30 @@ after = ownerSend(MAIN, "after restarting encryption");
 r = await client.call("wait_for_messages", { after: after - 1 });
 check(r.messages[0].content === "after restarting encryption", "follows a new generation: drops the old group and rejoins");
 
-// 4e. Race: right after the switch the agent finds no group and starts its own, while the owner's app
-// creates the real one and adds the agent (its commit lands first). The agent drops its own and joins.
+// 4e. The plugin never starts a group or decides who is in one (ClawScan on 0.9.1): after a switch it
+// waits for the owner's app to create the group and let it in, and a device the server lists stays out.
 ownerOff(); e.states?.clear?.();
 srv.on = true; srv.gen = 2; srv.commits = []; srv.welcomes = [];
-srv.afterEpoch = () => { web.deleteGroup(g); web.createGroup(g); ownerSync(); };
 await e.state(MAIN, true);
 await e.prepareResync();
-after = ownerSend(MAIN, "after the race");
+check(srv.commits.length === 0, "switched on, no group yet: the plugin doesn't start one");
+{ let m = ""; try { await client.call("send_message", { chat_id: MAIN, content: "secret before the owner's group" }); } catch (x) { m = String(x?.message); }
+  check(m && !srv.plainSent.includes("secret before the owner's group") && srv.commits.length === 0, "…and sends nothing until the owner's app lets it in"); }
+web.deleteGroup(g); web.createGroup(g); ownerSync();
+after = ownerSend(MAIN, "after the owner's new group");
 r = await client.call("wait_for_messages", { after: after - 1 });
-check(r.messages[0].content === "after the race", "drops its own group and joins the owner's (race after the switch)");
-await client.call("send_message", { chat_id: MAIN, content: "reply after race" });
-check(ownerRead(srv.rows.at(-1)).text === "reply after race", "the owner reads its reply after the race");
+check(r.messages[0].content === "after the owner's new group", "joins the group the owner's app made");
+await client.call("send_message", { chat_id: MAIN, content: "reply in the new group" });
+check(ownerRead(srv.rows.at(-1)).text === "reply in the new group", "the owner reads its reply");
+{
+  const ghost = new Device(enc.encode(`${OWNER}/ghost`));
+  devs(OWNER).set("ghost", [b64(ghost.keyPackage())]);       // the server lists a device the owner never added
+  const n = srv.commits.length, left = devs(OWNER).get("ghost").length;
+  await client.call("send_message", { chat_id: MAIN, content: "with a listed device" });
+  await e.prepareResync();
+  check(srv.commits.length === n && devs(OWNER).get("ghost").length === left && !web.members(g).includes(`${OWNER}/ghost`), "a device the server lists isn't let in by the plugin (no commit, no key package claimed)");
+  devs(OWNER).delete("ghost");
+}
 
 // 4f. Fail closed (ClawScan, 12 Dec): when the plugin can't check whether the chat is encrypted, nothing
 // goes out plain. It uses the last state it confirmed; with none, it refuses.
