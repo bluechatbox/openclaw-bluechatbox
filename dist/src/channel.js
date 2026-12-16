@@ -502,7 +502,7 @@ const bluechatboxPlugin = {
                   const back = await e.restorable([...sc.side.chats.values()]);
                   for (const b of back) {
                     try {
-                      await client.call("restore_side_chat", b, signal);
+                      await e.sendRestore(b);
                       await e.restored(b.chat_id);
                     } catch (err) {
                       dbg("restore_side_chat:", String(err?.message ?? err));

@@ -1087,6 +1087,10 @@ ${token}` : token;
     }
     return out;
   }
+  /** Sends one hand-back (the server takes it only while it waits for this agent's re-send after a restart). */
+  async sendRestore(item) {
+    await this.e2e("restore_side_chat", { chat_id: item.chat_id, ...item.description_e2e ? { description_e2e: item.description_e2e } : {}, ...item.image_e2e ? { image_e2e: item.image_e2e } : {} });
+  }
   /** A side chat's hand-back was accepted by the server: its kept copy now belongs to the current generation. */
   async restored(chat) {
     const s = await this.state(this.creds.ownerChatId).catch(() => null);

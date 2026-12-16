@@ -466,7 +466,7 @@ export const bluechatboxPlugin: any = {
                 try {
                   const back = await e.restorable([...sc.side.chats.values()]);
                   for (const b of back) {
-                    try { await client.call("restore_side_chat", b, signal); await e.restored(b.chat_id); }
+                    try { await e.sendRestore(b); await e.restored(b.chat_id); }
                     catch (err: any) { dbg("restore_side_chat:", String(err?.message ?? err)); }
                   }
                   if (back.length) await sc.refreshChats(client, signal);
