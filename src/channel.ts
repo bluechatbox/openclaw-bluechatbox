@@ -15,7 +15,7 @@ import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.8";
+const PLUGIN_VERSION = "0.9.9";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -458,7 +458,9 @@ export const bluechatboxPlugin: any = {
               const held = new Map<string, string>();
               for (const [id, ch] of sc.side.chats) if (!ch?.is_main && ch?.title) held.set(id, String(ch.title));
               await sc.refreshChats(client, signal);
-              if (it.on) for (const [id, ch] of sc.side.chats) if (!ch?.is_main && !ch?.title && !ch?.title_e2e && held.has(id)) ch.title = held.get(id);
+              // Also after a restart from a new device: the old encrypted title is still on the server but can't be
+              // opened in the new group, so it counts as missing.
+              if (it.on) for (const [id, ch] of sc.side.chats) if (!ch?.is_main && !ch?.title && (!ch?.title_e2e || !e.verified(ch, "title"))) { const t = held.get(id) ?? e.keptTitle(id); if (t) ch.title = t; }
               await resendTitles();
               // After the owner's new device restarted encryption: hand back the Instructions and pictures of side
               // chats that nobody in the new group can open any more (this agent still holds what it had checked).
@@ -467,9 +469,9 @@ export const bluechatboxPlugin: any = {
                   const back = await e.restorable([...sc.side.chats.values()]);
                   for (const b of back) {
                     try { await e.sendRestore(b); await e.restored(b.chat_id); }
-                    catch (err: any) { dbg("restore_side_chat:", String(err?.message ?? err)); }
+                    catch (err: any) { ctx.log?.warn?.(`bluechatbox: couldn't hand back a side chat's Instructions or picture: ${err?.message ?? err}`); }
                   }
-                  if (back.length) await sc.refreshChats(client, signal);
+                  if (back.length) { ctx.log?.info?.(`bluechatbox: handed back Instructions or pictures for ${back.length} side chat(s)`); await sc.refreshChats(client, signal); }
                 } catch (err: any) { dbg("restore:", String(err?.message ?? err)); }
               }
             }

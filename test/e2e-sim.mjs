@@ -306,6 +306,7 @@ check(evData.description === "Now: reply in Spanish", "an encrypted description 
   await client.call("set_chat_title", { chat_id: side.chat_id, title: "Bound title" });
   const tb = ownerTitle(srv.chats.get(side.chat_id).title_e2e);
   check(tb?.title === "Bound title" && tb.for === side.chat_id && tb.field === "title" && typeof tb.rev === "number", "titles the agent sets say which chat they are for");
+  check(e.keptTitle(side.chat_id) === "Bound title", "the side chat's last checked title is kept for a re-send after a restart");
 }
 // Only encrypted messages count in an encrypted chat (ClawScan on 0.9.3).
 {

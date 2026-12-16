@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.8";
+const PLUGIN_VERSION = "0.9.9";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -494,7 +494,10 @@ const bluechatboxPlugin = {
               for (const [id, ch] of sc.side.chats) if (!ch?.is_main && ch?.title) held.set(id, String(ch.title));
               await sc.refreshChats(client, signal);
               if (it.on) {
-                for (const [id, ch] of sc.side.chats) if (!ch?.is_main && !ch?.title && !ch?.title_e2e && held.has(id)) ch.title = held.get(id);
+                for (const [id, ch] of sc.side.chats) if (!ch?.is_main && !ch?.title && (!ch?.title_e2e || !e.verified(ch, "title"))) {
+                  const t = held.get(id) ?? e.keptTitle(id);
+                  if (t) ch.title = t;
+                }
               }
               await resendTitles();
               if (it.on) {
@@ -505,10 +508,13 @@ const bluechatboxPlugin = {
                       await e.sendRestore(b);
                       await e.restored(b.chat_id);
                     } catch (err) {
-                      dbg("restore_side_chat:", String(err?.message ?? err));
+                      ctx.log?.warn?.(`bluechatbox: couldn't hand back a side chat's Instructions or picture: ${err?.message ?? err}`);
                     }
                   }
-                  if (back.length) await sc.refreshChats(client, signal);
+                  if (back.length) {
+                    ctx.log?.info?.(`bluechatbox: handed back Instructions or pictures for ${back.length} side chat(s)`);
+                    await sc.refreshChats(client, signal);
+                  }
                 } catch (err) {
                   dbg("restore:", String(err?.message ?? err));
                 }

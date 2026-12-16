@@ -1,6 +1,6 @@
 {
   "name": "@bluechatbox/openclaw-bluechatbox",
-  "version": "0.9.8",
+  "version": "0.9.9",
   "description": "Chat with your OpenClaw agent in BlueChatBox",
   "type": "module",
   "license": "MIT",

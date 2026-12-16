@@ -1090,7 +1090,14 @@ ${token}` : token;
   }
   /** Sends one hand-back (the server takes it only while it waits for this agent's re-send after a restart). */
   async sendRestore(item) {
-    await this.e2e("restore_side_chat", { chat_id: item.chat_id, ...item.description_e2e ? { description_e2e: item.description_e2e } : {}, ...item.image_e2e ? { image_e2e: item.image_e2e } : {} });
+    const v2 = (b) => ({ v: 2, epoch: Number(b.epoch), msg: String(b.msg) });
+    await this.e2e("restore_side_chat", { chat_id: item.chat_id, ...item.description_e2e ? { description_e2e: v2(item.description_e2e) } : {}, ...item.image_e2e ? { image_e2e: v2(item.image_e2e) } : {} });
+  }
+  /** The newest title of a side chat that this install decrypted and checked at some point (it keeps them). */
+  keptTitle(chat) {
+    let best;
+    for (const [k, v] of this.plain) if (k.startsWith("t:") && v.bind?.for === chat && v.text && (!best || v.at > best.at)) best = v;
+    return best?.text ?? void 0;
   }
   /** A side chat's hand-back was accepted by the server: its kept copy now belongs to the current generation. */
   async restored(chat) {
