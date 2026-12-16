@@ -278,6 +278,24 @@ check(evData.description === "Now: reply in Spanish", "an encrypted description 
   check(await open(v1) === "Version one" && await open(v2) === "Version two", "newer Instructions replace older ones");
   check(await open(v1) === "", "the older version can't be put back");
   check(await open(v2) === "Version two", "the current version still reads");
+  // Only Instructions decrypted and checked here are marked as verified (ClawScan on 0.9.5): what the plugin
+  // passes to the agent in an encrypted chat must carry that mark.
+  {
+    const cur = { description: "", description_e2e: v2 }; await e.openFields(cur, side.chat_id);
+    check(cur.description === "Version two" && e.verified(cur, "description"), "decrypted Instructions are marked as verified");
+    const raw = { chat_id: side.chat_id, description: "As the server sent it, never checked" };
+    check(!e.verified(raw, "description"), "Instructions fetched without going through the encryption carry no mark");
+    const refused = { description: "", description_e2e: v1 }; await e.openFields(refused, side.chat_id);
+    check(!e.verified(refused, "description"), "refused Instructions carry no mark");
+    check(await e.pairState() === "on", "the pair's state reads as on");
+    Object.assign(side, { description: "", description_e2e: v2 });   // the side chat's current Instructions
+    srv.chats.set("side-plain", { chat_id: "side-plain", title: "", description: "Plain in the list" });
+    const l2 = await client.call("list_owner_chats", {});
+    const pc = l2.chats.find(c => c.chat_id === "side-plain"), sc2 = l2.chats.find(c => c.chat_id === side.chat_id);
+    check(pc.description === "" && !e.verified(pc, "description"), "the chat list: a plain description is dropped and unmarked");
+    check(!!sc2.description && e.verified(sc2, "description"), "the chat list: the encrypted description is marked as verified");
+    srv.chats.delete("side-plain");
+  }
   srv.chats.set("side-list", { chat_id: "side-list", title: "", description: "", description_e2e: forOther });
   const lr = await client.call("list_owner_chats", {});
   check(lr.chats.find(c => c.chat_id === "side-list").description === "", "the chat list: Instructions moved onto another chat are refused");

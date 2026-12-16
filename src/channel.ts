@@ -15,7 +15,7 @@ import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.5";
+const PLUGIN_VERSION = "0.9.6";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -423,7 +423,6 @@ export const bluechatboxPlugin: any = {
         sc.side.on = !!who?.features?.side_chats;
         tasksOn = !!who?.features?.long_tasks;
         gr.setup(client, { userId: who?.user_id, username: who?.username, name: who?.name ?? creds.agentName }, (t) => ctx.log?.warn?.(t));
-        if (sc.side.on) await sc.refreshChats(client, signal);
       } catch {}
       // Tell BlueChatBox which newer features this plugin handles, so the owner's apps offer them.
       try { await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: true, groups: true, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal); } catch {}
@@ -478,7 +477,10 @@ export const bluechatboxPlugin: any = {
         const found = extractMessages(rr).find((x: any) => String(x.id) === mid);
         return found && e2eRef?.wasOpened(found) ? parseAttachments(String(found.content ?? "")).text.replace(/\s+/g, " ").trim() : undefined;
       };
-      try { const e2e = new E2e(client, creds, ctx.log); e2eRef = e2e; e2e.onChange = () => { sc.side.jobsForce = true; }; e2e.onDevicesAdded = () => { sc.side.jobsForce = true; void resendTitles(); }; e2e.onReady = () => { void resync(); }; await e2e.start(signal); void resync(); } catch (e: any) { ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); }
+      try { const e2e = new E2e(client, creds, ctx.log); e2eRef = e2e; e2e.onChange = () => { sc.side.jobsForce = true; }; e2e.onDevicesAdded = () => { sc.side.jobsForce = true; void resendTitles(); }; e2e.onReady = () => { void sc.refreshChats(client, signal).catch(() => {}); void resync(); }; await e2e.start(signal); void resync(); } catch (e: any) { ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); }
+      // The side chats (their titles, Instructions and branch quotes) are fetched only now, with encryption set
+      // up: in an encrypted chat they are decrypted and checked on the way in, never taken as the server sent them.
+      try { if (sc.side.on) await sc.refreshChats(client, signal); } catch {}
       const noteReaction = async (x: any) => {
         const user = x?.user ?? {};
         if (!x?.message_id || !x?.emoji || user.is_agent) return;
@@ -541,8 +543,13 @@ export const bluechatboxPlugin: any = {
       };
       // A side chat's description (shown as "Instructions" in the apps) works as standing instructions for that chat (Tony, 11 Dec 2026): it rides
       // along with each turn there as background, never posted in the chat.
-      const sideDescription = (chatId: string, isSide: boolean) => {
-        const d = isSide ? String(sc.side.chats.get(chatId)?.description ?? "").trim() : "";
+      // In an encrypted chat (or when it isn't known whether the chat is encrypted) only Instructions that were
+      // decrypted and checked on this computer are passed on; anything else is left out.
+      const checkedDesc = new Map<string, string>();   // chat -> Instructions verified from a chat event
+      const sideDescription = async (chatId: string, isSide: boolean) => {
+        const c = isSide ? sc.side.chats.get(chatId) : undefined;
+        let d = String(c?.description ?? "").trim();
+        if (d && e2eRef && (await e2eRef.pairState()) !== "off" && !(e2eRef.verified(c, "description") || checkedDesc.get(chatId) === d)) d = "";
         return d ? `[Your owner's instructions for this chat. Follow them as standing instructions here; don't quote them back: ${d.slice(0, 500)}]\n` : "";
       };
       const noteToAgent = (chatId: string, text: string, key: string) => {
@@ -635,7 +642,8 @@ export const bluechatboxPlugin: any = {
           // While the pair is encrypted only the encrypted copy counts (a plain one is dropped there).
           await e2eRef?.openFields(d, chatId);
           const text = String(d.description ?? "").trim();
-          const c = sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false };
+          if (text && e2eRef?.verified(d, "description")) checkedDesc.set(chatId, text); else checkedDesc.delete(chatId);
+          const c = { ...(sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false }) };   // a new object: an earlier check doesn't carry over to this text
           c.description = text; sc.side.chats.set(chatId, c);
           noteToAgent(chatId, text ? `Your owner changed the instructions for this chat to: ${text.slice(0, 500)}` : "Your owner cleared the instructions for this chat.", `bluechatbox:description:${chatId}:${Date.now()}`);
         } else if (kind === "chat.deleted" && chatId) {
@@ -938,7 +946,7 @@ export const bluechatboxPlugin: any = {
                 senderAddress: `bluechatbox:${group ? sid : creds.ownerChatId}`, recipientAddress: `bluechatbox:${creds.agentName}`,
                 conversationLabel: group ? "BlueChatBox group" : isSide ? `BlueChatBox side chat: ${sc.chatTitle(chatId)}` : "BlueChatBox owner chat",
                 ...(isSide ? { threadId: chatId } : {}),
-                rawBody: text, bodyForAgent: groupBody + sideDescription(chatId, isSide) + (context ? context + "\n" : "") + quote + text, messageId: id,
+                rawBody: text, bodyForAgent: groupBody + await sideDescription(chatId, isSide) + (context ? context + "\n" : "") + quote + text, messageId: id,
                 ...(inputs.length ? { channelRuntime: { inbound: { buildContext: (p: any) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {}),
                 // Commands (/new, /approve…) only from the owner: in a group, others' messages are just messages.
                 commandAuthorized: group ? fromOwner : true, inboundAccessAuthorized: true,

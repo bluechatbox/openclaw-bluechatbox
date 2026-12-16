@@ -863,7 +863,10 @@ export class E2e {
         }
         // The same checks whether it was just decrypted or remembered from before.
         const ok = !!p && p.text !== null && this.boundTo(p, it.field, dest ?? (typeof it.o.chat_id === "string" ? it.o.chat_id : undefined), Number(s?.generation ?? 0));
-        if (on) { it.o[it.field] = ok ? p!.text : ""; opened.add(tag(it.o, it.field)); }
+        if (on) {
+          it.o[it.field] = ok ? p!.text : ""; opened.add(tag(it.o, it.field));
+          if (ok) { let f = this.okFields.get(it.o); if (!f) this.okFields.set(it.o, f = new Set()); f.add(it.field); }
+        }
         else if (ok && !it.o[it.field]) it.o[it.field] = p!.text;
       }
     }); } finally {
@@ -891,6 +894,17 @@ export class E2e {
     if (b.rev < (revs[key] ?? 0)) return false;
     revs[key] = b.rev;
     return true;
+  }
+  private okFields = new WeakMap<object, Set<string>>();   // objects whose title / description was decrypted and checked here
+  /** Whether this object's title or description came out of the encryption and passed its checks here
+   *  (as opposed to text the server sent, or anything fetched before encryption was set up). */
+  verified(o: any, field: "title" | "description"): boolean { return !!o && typeof o === "object" && !!this.okFields.get(o)?.has(field); }
+  /** "on", "off", or "unknown" when the server can't be asked and this computer has never seen the pair's state. */
+  async pairState(): Promise<"on" | "off" | "unknown"> {
+    const owner = this.creds.ownerChatId;
+    if (!owner) return "off";
+    try { return (await this.state(owner)).on ? "on" : "off"; }
+    catch { const v = this.knownOn.get(owner) ?? this.st?.on?.[owner] ?? savedOn(owner); return v === undefined ? "unknown" : v ? "on" : "off"; }
   }
   private ids = new WeakMap<object, number>();
   private idSeq = 0;

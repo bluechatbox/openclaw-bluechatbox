@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.5";
+const PLUGIN_VERSION = "0.9.6";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -455,7 +455,6 @@ const bluechatboxPlugin = {
         sc.side.on = !!who?.features?.side_chats;
         tasksOn = !!who?.features?.long_tasks;
         gr.setup(client, { userId: who?.user_id, username: who?.username, name: who?.name ?? creds.agentName }, (t) => ctx.log?.warn?.(t));
-        if (sc.side.on) await sc.refreshChats(client, signal);
       } catch {
       }
       try {
@@ -529,12 +528,18 @@ const bluechatboxPlugin = {
           void resendTitles();
         };
         e2e.onReady = () => {
+          void sc.refreshChats(client, signal).catch(() => {
+          });
           void resync();
         };
         await e2e.start(signal);
         void resync();
       } catch (e) {
         ctx.log?.warn?.(`bluechatbox e2e: ${e?.message ?? e}`);
+      }
+      try {
+        if (sc.side.on) await sc.refreshChats(client, signal);
+      } catch {
       }
       const noteReaction = async (x) => {
         const user = x?.user ?? {};
@@ -596,8 +601,11 @@ const bluechatboxPlugin = {
         const r = R.resolveAgentRoute({ cfg: ctx.cfg, channel: ID, accountId: "default", peer: { kind: "group", id: chatId } });
         return { agentId: r.agentId, sessionKey: r.sessionKey };
       };
-      const sideDescription = (chatId, isSide) => {
-        const d = isSide ? String(sc.side.chats.get(chatId)?.description ?? "").trim() : "";
+      const checkedDesc = /* @__PURE__ */ new Map();
+      const sideDescription = async (chatId, isSide) => {
+        const c = isSide ? sc.side.chats.get(chatId) : void 0;
+        let d = String(c?.description ?? "").trim();
+        if (d && e2eRef && await e2eRef.pairState() !== "off" && !(e2eRef.verified(c, "description") || checkedDesc.get(chatId) === d)) d = "";
         return d ? `[Your owner's instructions for this chat. Follow them as standing instructions here; don't quote them back: ${d.slice(0, 500)}]
 ` : "";
       };
@@ -712,7 +720,9 @@ const bluechatboxPlugin = {
           const d = { ...ev?.data ?? {}, ...ev?.description !== void 0 ? { description: ev.description } : {}, ...ev?.description_e2e ? { description_e2e: ev.description_e2e } : {} };
           await e2eRef?.openFields(d, chatId);
           const text = String(d.description ?? "").trim();
-          const c = sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false };
+          if (text && e2eRef?.verified(d, "description")) checkedDesc.set(chatId, text);
+          else checkedDesc.delete(chatId);
+          const c = { ...sc.side.chats.get(chatId) ?? { chat_id: chatId, is_main: false } };
           c.description = text;
           sc.side.chats.set(chatId, c);
           noteToAgent(chatId, text ? `Your owner changed the instructions for this chat to: ${text.slice(0, 500)}` : "Your owner cleared the instructions for this chat.", `bluechatbox:description:${chatId}:${Date.now()}`);
@@ -1123,7 +1133,7 @@ ${m.your_person_instructions}]
               conversationLabel: group ? "BlueChatBox group" : isSide ? `BlueChatBox side chat: ${sc.chatTitle(chatId)}` : "BlueChatBox owner chat",
               ...isSide ? { threadId: chatId } : {},
               rawBody: text,
-              bodyForAgent: groupBody + sideDescription(chatId, isSide) + (context ? context + "\n" : "") + quote + text,
+              bodyForAgent: groupBody + await sideDescription(chatId, isSide) + (context ? context + "\n" : "") + quote + text,
               messageId: id,
               ...inputs.length ? { channelRuntime: { inbound: { buildContext: (p) => buildChannelInboundEventContext({ ...p, media: toInboundMediaFacts(inputs, { messageId: id }) }) } } } : {},
               // Commands (/new, /approve…) only from the owner: in a group, others' messages are just messages.

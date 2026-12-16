@@ -991,6 +991,11 @@ ${token}` : token;
           if (on) {
             it.o[it.field] = ok ? p.text : "";
             opened.add(tag(it.o, it.field));
+            if (ok) {
+              let f = this.okFields.get(it.o);
+              if (!f) this.okFields.set(it.o, f = /* @__PURE__ */ new Set());
+              f.add(it.field);
+            }
           } else if (ok && !it.o[it.field]) it.o[it.field] = p.text;
         }
       });
@@ -1018,6 +1023,24 @@ ${token}` : token;
     if (b.rev < (revs[key] ?? 0)) return false;
     revs[key] = b.rev;
     return true;
+  }
+  okFields = /* @__PURE__ */ new WeakMap();
+  // objects whose title / description was decrypted and checked here
+  /** Whether this object's title or description came out of the encryption and passed its checks here
+   *  (as opposed to text the server sent, or anything fetched before encryption was set up). */
+  verified(o, field) {
+    return !!o && typeof o === "object" && !!this.okFields.get(o)?.has(field);
+  }
+  /** "on", "off", or "unknown" when the server can't be asked and this computer has never seen the pair's state. */
+  async pairState() {
+    const owner = this.creds.ownerChatId;
+    if (!owner) return "off";
+    try {
+      return (await this.state(owner)).on ? "on" : "off";
+    } catch {
+      const v = this.knownOn.get(owner) ?? this.st?.on?.[owner] ?? savedOn(owner);
+      return v === void 0 ? "unknown" : v ? "on" : "off";
+    }
   }
   ids = /* @__PURE__ */ new WeakMap();
   idSeq = 0;
