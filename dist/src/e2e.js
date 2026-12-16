@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { hooks, saveCreds } from "./client.js";
 const req = createRequire(import.meta.url);
 let core;
@@ -129,6 +130,24 @@ function writeSecret(p, data) {
   const tmp = `${p}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, data, { mode: 384 });
   fs.renameSync(tmp, p);
+}
+const inRun = new AsyncLocalStorage();
+const ACCEPT_OFF = "accept-off";
+const HELD = "BlueChatBox says end-to-end encryption was turned off for this chat, but this computer hasn't received your signed confirmation, so nothing was sent unencrypted. Turn encryption off again from an up-to-date BlueChatBox app, or run `openclaw bluechatbox encryption accept-off` on this computer.";
+class HeldError extends Error {
+  constructor() {
+    super(HELD);
+  }
+}
+function readSaved() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(stateDir(), "state.json"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+function acceptOffLocally() {
+  writeSecret(path.join(stateDir(), ACCEPT_OFF), (/* @__PURE__ */ new Date()).toISOString());
 }
 function savedOn(chat) {
   try {
@@ -268,7 +287,7 @@ class E2e {
           const now = await this.state(this.creds.ownerChatId, true);
           await this.run(async () => {
             if (ticks % 10 === 0) await this.register();
-            if (now.on && now.group_chat_id) await this.sync(now.group_chat_id, true, true);
+            if (now.on && !now.held && now.group_chat_id) await this.sync(now.group_chat_id, true, true);
           });
         } catch (e) {
           this.log.warn?.(`bluechatbox e2e: ${e?.message ?? e}`);
@@ -309,7 +328,7 @@ class E2e {
   run(fn) {
     const next = this.chain.then(async () => {
       try {
-        return await fn();
+        return await inRun.run(true, fn);
       } finally {
         if (this.device) this.save();
       }
@@ -375,7 +394,7 @@ class E2e {
   async state(chatId, fresh = false) {
     const hit = this.states.get(chatId);
     if (hit && !fresh && Date.now() - hit.at < 3e4) return hit.s;
-    const s = await this.e2e("state", { chat_id: chatId });
+    const s = await this.guardOff(chatId, await this.e2e("state", { chat_id: chatId }));
     this.states.set(chatId, { at: Date.now(), s });
     this.knownOn.set(chatId, !!s.on);
     if (this.st && (this.st.on ??= {})[chatId] !== !!s.on) {
@@ -452,6 +471,91 @@ class E2e {
     }
     this.synced.set(main, last);
     return true;
+  }
+  // ---- only the owner turns encryption off ------------------------------------------------------
+  // The server says whether a pair is encrypted, but a server that could just say "off" could read the
+  // agent's next messages. So once this install has seen a pair encrypted, "off" counts only with the
+  // owner's notice: an MLS message from one of their devices, in the pair's group, saying this
+  // generation is turned off. Without it the pair is still treated as encrypted (held), and since the
+  // server no longer takes encrypted posts, nothing is sent at all.
+  heldLogged = /* @__PURE__ */ new Set();
+  badNotices = /* @__PURE__ */ new Set();
+  needOf(main) {
+    const st = this.st ?? readSaved();
+    const n = st?.need?.[main];
+    if (typeof n === "number") return n;
+    return st?.on?.[main] === true ? Number(st?.gen?.[main] ?? 0) : void 0;
+  }
+  async guardOff(chatId, s) {
+    const main = String(s?.group_chat_id ?? this.creds.ownerChatId ?? chatId);
+    if (s?.on) {
+      if (this.st) {
+        const gen = Number(s.generation ?? 0);
+        if ((this.st.need ??= {})[main] !== gen) {
+          this.st.need[main] = gen;
+          if (this.device) void this.run(async () => {
+          });
+        }
+      }
+      this.heldLogged.delete(main);
+      return s;
+    }
+    const need = this.needOf(main);
+    if (need === void 0) return s;
+    let ok = false;
+    if (this.st && this.device) {
+      try {
+        ok = inRun.getStore() ? await this.acceptOff(main, need, s) : await this.run(() => this.acceptOff(main, need, s));
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      this.heldLogged.delete(main);
+      return s;
+    }
+    if (!this.heldLogged.has(main)) {
+      this.heldLogged.add(main);
+      this.log.warn?.("bluechatbox e2e: the server says encryption was turned off, but there's no signed confirmation from the owner's device; nothing will be sent unencrypted. Turn it off again from an up-to-date BlueChatBox app, or run `openclaw bluechatbox encryption accept-off` here.");
+    }
+    return { ...s, on: true, held: true };
+  }
+  /** True once the pair may go back to plain: the owner's notice checks out, or the local command was run. */
+  async acceptOff(main, need, s) {
+    const done = (how) => {
+      delete this.st.need?.[main];
+      (this.st.on ??= {})[main] = false;
+      this.log.info?.(`bluechatbox e2e: encryption turned off (${how})`);
+      return true;
+    };
+    const marker = path.join(stateDir(), ACCEPT_OFF);
+    if (fs.existsSync(marker)) {
+      try {
+        fs.unlinkSync(marker);
+      } catch {
+      }
+      return done("accepted on this computer");
+    }
+    const n = s?.off_notice;
+    if (!n?.msg || Number(n.generation ?? NaN) !== need) return false;
+    const key = crypto.createHash("sha256").update(n.msg).digest("base64url");
+    if (this.badNotices.has(key)) return false;
+    const d = this.device, g = gid(main);
+    if (!d.hasGroup(g) || Number(this.st.gen?.[main] ?? 0) !== need) return false;
+    if (Number(n.epoch ?? 0) > Number(d.epoch(g))) await this.applyCommits(main);
+    let ok = false;
+    try {
+      const got = d.process(g, unb64(n.msg));
+      const body = got.kind === "app" && got.plaintext ? JSON.parse(dec.decode(got.plaintext)) : null;
+      ok = !!body && body.chat_id === main && Number(body.e2e_off?.generation ?? NaN) === need;
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      this.badNotices.add(key);
+      return false;
+    }
+    return done("signed by the owner's device");
   }
   /** In the group: joined from a waiting welcome, or created by us if nobody has yet. */
   async joinOrCreate(main, on) {
@@ -854,8 +958,11 @@ ${token}` : token;
    *  one, else the last one we had confirmed; with neither, nothing is sent (never plain on a guess). */
   async onForSend(chatId) {
     try {
-      return !!(await this.state(chatId, true)).on;
+      const s = await this.state(chatId, true);
+      if (s.held) throw new HeldError();
+      return !!s.on;
     } catch (e) {
+      if (e instanceof HeldError) throw e;
       if ((this.knownOn.get(chatId) ?? this.st?.on?.[chatId]) === true) return true;
       throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
     }
@@ -958,8 +1065,11 @@ ${token}` : token;
     const chat = String(args?.chat_id ?? this.creds.ownerChatId);
     let on;
     try {
-      on = !!(await this.state(chat, true)).on;
+      const s = await this.state(chat, true);
+      if (s.held) throw new HeldError();
+      on = !!s.on;
     } catch (e) {
+      if (e instanceof HeldError) throw e;
       if ((this.knownOn.get(chat) ?? this.st?.on?.[chat] ?? savedOn(chat)) !== true)
         throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
       on = true;
@@ -1042,5 +1152,6 @@ ${token}` : token;
 }
 export {
   E2e,
+  acceptOffLocally,
   net
 };

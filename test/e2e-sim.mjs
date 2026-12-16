@@ -33,7 +33,7 @@ const srv = { opened: new Set(), viewOnce: new Set(), hiccup: false, on: false, 
 const devs = (u) => srv.devices.get(u) ?? srv.devices.set(u, new Map()).get(u);
 function api(tool, a) {
   if (tool === "e2e") switch (a.action) {
-    case "state": if (srv.stateFail) throw new Error("fetch failed"); return { available: true, on: srv.on, group_chat_id: MAIN, epoch: srv.commits.length, generation: srv.gen ?? 0 };
+    case "state": if (srv.stateFail) throw new Error("fetch failed"); return { available: true, on: srv.on, group_chat_id: MAIN, epoch: srv.commits.length, generation: srv.gen ?? 0, ...(!srv.on && srv.offNotice ? { off_notice: srv.offNotice } : {}) };
     case "devices": return { devices: [...devs(a.user_id)].map(([device_id, kps]) => ({ device_id, unused: kps.length })) };
     case "publish_key_packages": { const l = devs(AGENT).get(a.device_id) ?? []; l.push(...a.packages); devs(AGENT).set(a.device_id, l); return { unused: l.length }; }
     case "forget_device": for (const m of srv.devices.values()) m.delete(a.device_id); return {};
@@ -102,6 +102,12 @@ function ownerSend(chat, text) {
   srv.rows.push({ id: `m${++srv.seq}`, seq: srv.seq, chat_id: chat, user_id: OWNER, content: "🔒 Encrypted message", e2e: { v: 2, epoch: Number(web.epoch(g)), msg } });
   return srv.seq;
 }
+// The owner turns encryption off in their app: it sends its signed notice with the switch.
+function offNotice(gen = srv.gen ?? 0, chat = MAIN) {
+  ownerSync();
+  return { epoch: Number(web.epoch(g)), generation: gen, msg: b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: chat, e2e_off: { generation: gen } })))) };
+}
+function ownerOff() { srv.offNotice = web.hasGroup(g) ? offNotice() : null; srv.on = false; }
 const ownerRead = (row) => JSON.parse(dec.decode(web.process(g, unb64(row.e2e.msg)).plaintext));
 
 // 1. Start while off: registers key packages, doesn't encrypt.
@@ -238,12 +244,12 @@ ownerSend(MAIN, "just kiwi");
 r = await client.call("search_messages", { chat_id: MAIN, query: "Lemon KIWI", limit: 10 });
 check(r.searched_on_this_computer && r.results.length === 1 && r.results[0].content === "the kiwi lemon smoothie recipe", "encrypted search finds the decrypted message, every word matched");
 check(!(srv.searched ?? []).length, "and no search words went to the server");
-srv.on = false; await e.state(MAIN, true);
+ownerOff(); await e.state(MAIN, true);
 await client.call("search_messages", { chat_id: MAIN, query: "plain words" });
 check((srv.searched ?? []).includes("plain words"), "a plain chat is still searched by the server");
 srv.on = true; await e.state(MAIN, true);
 let changed = null; e.onChange = (on) => { changed = on; };
-srv.on = false; await e.state(MAIN, true);
+ownerOff(); await e.state(MAIN, true);
 check(changed === false, "switching off is noticed (jobs get re-reported)");
 await client.call("report_scheduled_jobs", { jobs: [{ job_id: "j1", title: "Morning brief", schedule: "Every day at 8:00", paused: false }] });
 check(srv.jobs[0].title === "Morning brief", "jobs go plain again while off");
@@ -251,7 +257,7 @@ srv.on = true; await e.state(MAIN, true);
 
 // 4d. Off and on again starts a new group (generation 1): the agent drops its copy and rejoins.
 // A running task card posted while off is re-sent encrypted; the switch is marked until the agent re-sends.
-srv.on = false; e.states?.clear?.();
+ownerOff(); e.states?.clear?.();
 await client.call("send_message", { chat_id: MAIN, content: "⏳ Working on: plain card", task: { id: "t1", status: "running" } });
 const card = srv.rows.at(-1);
 check(card.content === "⏳ Working on: plain card" && !card.e2e, "a task card posted while off goes out plain");
@@ -274,7 +280,7 @@ check(r.messages[0].content === "after restarting encryption", "follows a new ge
 
 // 4e. Race: right after the switch the agent finds no group and starts its own, while the owner's app
 // creates the real one and adds the agent (its commit lands first). The agent drops its own and joins.
-srv.on = false; e.states?.clear?.();
+ownerOff(); e.states?.clear?.();
 srv.on = true; srv.gen = 2; srv.commits = []; srv.welcomes = [];
 srv.afterEpoch = () => { web.deleteGroup(g); web.createGroup(g); ownerSync(); };
 await e.state(MAIN, true);
@@ -354,9 +360,9 @@ check(ownerRead(srv.rows.at(-1)).text === "reply after race", "the owner reads i
   msg = ""; try { await client.call("send_message", { chat_id: "never-seen-chat", content: "x" }); } catch (x) { msg = String(x?.message); }
   check(/Couldn't check/.test(msg) && srv.rows.length === before, "not ready, server silent, chat never seen: refused");
   srv.stateFail = false;
-  srv.on = false; w.states.clear();
-  await client.call("send_message", { chat_id: MAIN, content: "plain while off" });
-  check(srv.rows.at(-1).content === "plain while off", "a chat that's not encrypted still works while not ready");
+  ownerOff(); w.states.clear();
+  msg = ""; try { await client.call("send_message", { chat_id: MAIN, content: "plain while not ready" }); } catch (x) { msg = String(x?.message); }
+  check(/signed confirmation/.test(msg) && !srv.plainSent.includes("plain while not ready"), "switched off while not ready: held until the owner's notice can be checked");
   srv.on = true; w.states.clear();
   fs.writeFileSync(lockPath, oldLock);
   for (let i = 0; i < 40 && !w.active; i++) await new Promise(r => setTimeout(r, 50));
@@ -369,17 +375,58 @@ check(ownerRead(srv.rows.at(-1)).text === "reply after race", "the owner reads i
 // 4j. Right after the owner switches on (ClawScan on 0.7.3): no cached "off" lets a message go out plain,
 // and an old "off" is never leave to send plain when the server can't be asked.
 {
-  srv.on = false;
+  ownerOff();
   await client.call("send_message", { chat_id: MAIN, content: "plain while off (4j)" });
   check(srv.rows.at(-1).content === "plain while off (4j)", "off: plain");
   srv.on = true;   // the owner switches on; no event has arrived yet
   await client.call("send_message", { chat_id: MAIN, content: "secret right after on" });
   check(srv.rows.at(-1).e2e && !srv.plainSent.includes("secret right after on"), "switched on seconds ago: sent encrypted, and no plain request ever reached the server");
-  srv.on = false; await client.call("send_message", { chat_id: MAIN, content: "plain again (4j)" });
+  ownerOff(); await client.call("send_message", { chat_id: MAIN, content: "plain again (4j)" });
   srv.stateFail = true;
   let msg = ""; try { await client.call("send_message", { chat_id: MAIN, content: "secret, server silent, last seen off" }); } catch (x) { msg = String(x?.message); }
   check(/Couldn't check/.test(msg) && !srv.plainSent.includes("secret, server silent, last seen off"), "server silent, last seen off: refused, nothing sent");
   srv.stateFail = false; srv.on = true;
+}
+
+// 4k. Only the owner turns encryption off (ClawScan on 0.9.0): the server saying "off" isn't enough.
+{
+  const held = async (what, fn) => { let m = ""; try { await fn(); } catch (x) { m = String(x?.message); } check(/signed confirmation/.test(m), what); };
+  srv.on = true; await client.call("send_message", { chat_id: MAIN, content: "seen on" });        // the plugin sees the pair encrypted
+  const stale = offNotice();                       // a real notice, used once below and then replayed
+  srv.on = false; srv.offNotice = null;            // the server just says "off"
+  const rowsBefore = srv.rows.length, plainBefore = srv.plainSent.length;
+  await held("off without the owner's notice: a message is refused", () => client.call("send_message", { chat_id: MAIN, content: "secret 4k" }));
+  await held("…and a side-chat message", () => client.call("send_message", { chat_id: SIDE, content: "secret 4k side" }));
+  await held("…and a poll", () => client.call("create_poll", { chat_id: MAIN, question: "secret poll?", options: ["a", "b"] }));
+  await held("…and a file", () => client.call("send_file", { chat_id: MAIN, data_base64: Buffer.from("secret file").toString("base64"), filename: "s.txt" }));
+  await held("…and a search", () => client.call("search_messages", { chat_id: MAIN, query: "secretword" }));
+  await held("…and a job report", () => client.call("report_scheduled_jobs", { jobs: [{ job_id: "j9", title: "Secret job", schedule: "daily", paused: false }] }));
+  await held("…and a new chat's title", () => client.call("new_chat", { title: "Secret title" }));
+  check(srv.rows.length === rowsBefore && srv.plainSent.length === plainBefore && !(srv.searched ?? []).includes("secretword") && !srv.jobs.some(j => j.title === "Secret job"), "nothing reached the server in plain");
+  srv.offNotice = { epoch: 0, generation: srv.gen ?? 0, msg: "bm90IGFuIG1scyBtZXNzYWdl" };
+  await held("a made-up notice is refused", () => client.call("send_message", { chat_id: MAIN, content: "secret 4k forged" }));
+  srv.offNotice = offNotice((srv.gen ?? 0) + 1);
+  await held("a notice for another generation is refused", () => client.call("send_message", { chat_id: MAIN, content: "secret 4k gen" }));
+  srv.offNotice = { ...offNotice(), generation: (srv.gen ?? 0) };
+  srv.offNotice.msg = b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: "another-chat", e2e_off: { generation: srv.gen ?? 0 } }))));
+  await held("a notice made for another chat is refused", () => client.call("send_message", { chat_id: MAIN, content: "secret 4k chat" }));
+  srv.stateFail = true;
+  { let m = ""; try { await client.call("send_message", { chat_id: MAIN, content: "secret 4k silent" }); } catch (x) { m = String(x?.message); } check(!srv.plainSent.includes("secret 4k silent"), "server silent while held: nothing goes out plain"); }
+  srv.stateFail = false;
+  srv.offNotice = stale;
+  await client.call("send_message", { chat_id: MAIN, content: "plain after the owner's notice" });
+  check(srv.rows.at(-1).content === "plain after the owner's notice", "the owner's notice turns it off: plain again");
+  // On again (same group here), then the server replays the old notice.
+  srv.on = true; await client.call("send_message", { chat_id: MAIN, content: "seen on" });
+  srv.on = false; srv.offNotice = stale;
+  await held("a replayed notice is refused", () => client.call("send_message", { chat_id: MAIN, content: "secret 4k replay" }));
+  // The person running the agent can accept it on this computer.
+  const { acceptOffLocally } = await import(path.join(root, "dist/src/e2e.js"));
+  acceptOffLocally();
+  await client.call("send_message", { chat_id: MAIN, content: "plain after accept-off" });
+  check(srv.rows.at(-1).content === "plain after accept-off" && !fs.existsSync(path.join(dir, "bluechatbox/e2e/accept-off")), "accept-off on this computer: plain again, used once");
+  check(!srv.plainSent.some(t => t.startsWith("secret 4k")), "none of the refused messages ever went out");
+  srv.on = true; await client.call("send_message", { chat_id: MAIN, content: "seen on" });
 }
 
 // 5. Restart: state restored from disk.

@@ -15,7 +15,7 @@ import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.0";
+const PLUGIN_VERSION = "0.9.1";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 

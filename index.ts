@@ -24,6 +24,9 @@ export default defineChannelPluginEntry({
         .action(async (o: any) => { await connect(o.name, { yes: !!o.yes, owner: o.owner }); });
       bcb.command("status").description("Show whether your agent is connected to BlueChatBox")
         .action(async () => { await status(); });
+      bcb.command("encryption").description("End-to-end encryption on this computer")
+        .command("accept-off").description("Accept that encryption was turned off when your app couldn't send its signed confirmation")
+        .action(async () => { (await import("./src/e2e.js")).acceptOffLocally(); console.log("Done. If BlueChatBox shows encryption as off for your agent, it will send unencrypted again from its next message."); });
       bcb.command("disconnect").description("Forget this agent's BlueChatBox sign-in on this computer")
         .option("--yes", "Do not ask for confirmation")
         .action(async (o: any) => { await disconnect({ yes: !!o.yes }); });

@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { hooks, saveCreds, type BcbClient, type Creds } from "./client.js";
 
 const req = createRequire(import.meta.url);
@@ -29,10 +30,15 @@ const keyOf = (id: string, msg: string) => `${id}:${crypto.createHash("sha256").
 const PLACEHOLDER = "🔒 Encrypted message";
 const MAX_PLAIN = 5000;
 
-type ChatState = { available: boolean; on: boolean; group_chat_id?: string; epoch?: number; generation?: number };
+type ChatState = { available: boolean; on: boolean; group_chat_id?: string; epoch?: number; generation?: number;
+  off_notice?: { epoch?: number; msg?: string; generation?: number };   // the owner's signed "encryption off" (see guardOff)
+  held?: boolean };                                                     // the server says off, but no valid notice: still treated as on
 // gen: per group, the server's `generation` our copy belongs to (missing = 0). Turning encryption
 // off and on again starts a new group with a new generation: our old copy is then dropped.
-type Saved = { user_id: string; device_id: string; joined: Record<string, number>; gen?: Record<string, number>; created?: Record<string, boolean>; on?: Record<string, boolean> };
+type Saved = { user_id: string; device_id: string; joined: Record<string, number>; gen?: Record<string, number>; created?: Record<string, boolean>; on?: Record<string, boolean>;
+  // need: pairs this install has seen encrypted, with the generation. Only the owner's signed notice (or the
+  // local accept-off command) takes a pair out; the server saying "off" does not.
+  need?: Record<string, number> };
 // A file inside an encrypted message (protocol: AES-256-GCM per file, key in the MLS message).
 type Att = { id: string; kind?: string; name?: string; mime?: string; size?: number; key: string; nonce: string; sha256: string; width?: number; height?: number; duration_ms?: number | null; view_once?: boolean };
 // extra: the body's cards (poll, location, meeting_point, contact), shown as if they were in the payload.
@@ -131,6 +137,17 @@ function writeSecret(p: string, data: string | Uint8Array) {
   fs.writeFileSync(tmp, data, { mode: 0o600 });
   fs.renameSync(tmp, p);
 }
+
+const inRun = new AsyncLocalStorage<boolean>();   // true inside run(): the MLS state is ours to touch
+const ACCEPT_OFF = "accept-off";                  // marker file written by `openclaw bluechatbox encryption accept-off`
+const HELD = "BlueChatBox says end-to-end encryption was turned off for this chat, but this computer hasn't received your signed confirmation, so nothing was sent unencrypted. Turn encryption off again from an up-to-date BlueChatBox app, or run `openclaw bluechatbox encryption accept-off` on this computer.";
+class HeldError extends Error { constructor() { super(HELD); } }
+function readSaved(): Saved | null {
+  try { return JSON.parse(fs.readFileSync(path.join(stateDir(), "state.json"), "utf8")); } catch { return null; }
+}
+/** For the person running the agent: accept that encryption is off without the owner's signed notice
+ *  (no owner device can make one any more, say). The gateway picks the marker up on its next check. */
+export function acceptOffLocally() { writeSecret(path.join(stateDir(), ACCEPT_OFF), new Date().toISOString()); }
 
 /** The last on/off this install confirmed for a chat, read from its saved state (no lock needed to read). */
 function savedOn(chat: string): boolean | undefined {
@@ -240,7 +257,7 @@ export class E2e {
           const now = await this.state(this.creds.ownerChatId!, true);
           await this.run(async () => {
             if (ticks % 10 === 0) await this.register();
-            if (now.on && now.group_chat_id) await this.sync(now.group_chat_id, true, true);
+            if (now.on && !now.held && now.group_chat_id) await this.sync(now.group_chat_id, true, true);
           });
         } catch (e: any) { this.log.warn?.(`bluechatbox e2e: ${e?.message ?? e}`); }
       }
@@ -280,7 +297,7 @@ export class E2e {
   /** Serialises everything that touches the MLS state, and saves it after each step. */
   private run<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.chain.then(async () => {
-      try { return await fn(); }
+      try { return await inRun.run(true, fn); }
       finally { if (this.device) this.save(); }
     });
     this.chain = next.catch(() => {});
@@ -335,7 +352,7 @@ export class E2e {
   async state(chatId: string, fresh = false): Promise<ChatState> {
     const hit = this.states.get(chatId);
     if (hit && !fresh && Date.now() - hit.at < 30_000) return hit.s;
-    const s = await this.e2e("state", { chat_id: chatId }) as ChatState;
+    const s = await this.guardOff(chatId, await this.e2e("state", { chat_id: chatId }) as ChatState);
     this.states.set(chatId, { at: Date.now(), s });
     this.knownOn.set(chatId, !!s.on);
     if (this.st && (this.st.on ??= {})[chatId] !== !!s.on) { this.st.on[chatId] = !!s.on; if (this.device) void this.run(async () => {}); }
@@ -400,6 +417,73 @@ export class E2e {
     }
     this.synced.set(main, last);
     return true;
+  }
+
+  // ---- only the owner turns encryption off ------------------------------------------------------
+  // The server says whether a pair is encrypted, but a server that could just say "off" could read the
+  // agent's next messages. So once this install has seen a pair encrypted, "off" counts only with the
+  // owner's notice: an MLS message from one of their devices, in the pair's group, saying this
+  // generation is turned off. Without it the pair is still treated as encrypted (held), and since the
+  // server no longer takes encrypted posts, nothing is sent at all.
+  private heldLogged = new Set<string>();
+  private badNotices = new Set<string>();
+
+  private needOf(main: string): number | undefined {
+    const st = this.st ?? readSaved();
+    const n = st?.need?.[main];
+    if (typeof n === "number") return n;
+    return st?.on?.[main] === true ? Number(st?.gen?.[main] ?? 0) : undefined;   // saved by a version before `need`
+  }
+
+  private async guardOff(chatId: string, s: ChatState): Promise<ChatState> {
+    const main = String(s?.group_chat_id ?? this.creds.ownerChatId ?? chatId);
+    if (s?.on) {
+      if (this.st) {
+        const gen = Number(s.generation ?? 0);
+        if ((this.st.need ??= {})[main] !== gen) { this.st.need[main] = gen; if (this.device) void this.run(async () => {}); }
+      }
+      this.heldLogged.delete(main);
+      return s;
+    }
+    const need = this.needOf(main);
+    if (need === undefined) return s;
+    let ok = false;
+    if (this.st && this.device) {
+      try { ok = inRun.getStore() ? await this.acceptOff(main, need, s) : await this.run(() => this.acceptOff(main, need, s)); }
+      catch { ok = false; }
+    }
+    if (ok) { this.heldLogged.delete(main); return s; }
+    if (!this.heldLogged.has(main)) {
+      this.heldLogged.add(main);
+      this.log.warn?.("bluechatbox e2e: the server says encryption was turned off, but there's no signed confirmation from the owner's device; nothing will be sent unencrypted. Turn it off again from an up-to-date BlueChatBox app, or run `openclaw bluechatbox encryption accept-off` here.");
+    }
+    return { ...s, on: true, held: true };
+  }
+
+  /** True once the pair may go back to plain: the owner's notice checks out, or the local command was run. */
+  private async acceptOff(main: string, need: number, s: ChatState): Promise<boolean> {
+    const done = (how: string) => {
+      delete this.st.need?.[main]; (this.st.on ??= {})[main] = false;
+      this.log.info?.(`bluechatbox e2e: encryption turned off (${how})`);
+      return true;
+    };
+    const marker = path.join(stateDir(), ACCEPT_OFF);
+    if (fs.existsSync(marker)) { try { fs.unlinkSync(marker); } catch {} return done("accepted on this computer"); }
+    const n = s?.off_notice;
+    if (!n?.msg || Number(n.generation ?? NaN) !== need) return false;
+    const key = crypto.createHash("sha256").update(n.msg).digest("base64url");
+    if (this.badNotices.has(key)) return false;
+    const d = this.device, g = gid(main);
+    if (!d.hasGroup(g) || Number(this.st.gen?.[main] ?? 0) !== need) return false;
+    if (Number(n.epoch ?? 0) > Number(d.epoch(g))) await this.applyCommits(main);   // a failure here: try again next time
+    let ok = false;
+    try {
+      const got = d.process(g, unb64(n.msg));
+      const body = got.kind === "app" && got.plaintext ? JSON.parse(dec.decode(got.plaintext)) : null;
+      ok = !!body && body.chat_id === main && Number(body.e2e_off?.generation ?? NaN) === need;
+    } catch { ok = false; }
+    if (!ok) { this.badNotices.add(key); return false; }
+    return done("signed by the owner's device");
   }
 
   /** In the group: joined from a waiting welcome, or created by us if nobody has yet. */
@@ -753,8 +837,9 @@ export class E2e {
   private async onForSend(chatId: string): Promise<boolean> {
     // Always a fresh answer: a cached "off" from a few seconds ago must not let anything go out plain
     // right after the owner switches encryption on.
-    try { return !!(await this.state(chatId, true)).on; }
+    try { const s = await this.state(chatId, true); if (s.held) throw new HeldError(); return !!s.on; }
     catch (e: any) {
+      if (e instanceof HeldError) throw e;
       // An old "on" leads to the encrypted path, which needs the server too, so it fails rather than going
       // out plain. An old "off" is never taken as leave to send plain.
       if ((this.knownOn.get(chatId) ?? this.st?.on?.[chatId]) === true) return true;
@@ -855,8 +940,9 @@ export class E2e {
     if (!(SENDS.has(tool) || tool === "search_messages") || !this.creds.ownerChatId) return c.callRaw(tool, args, signal);
     const chat = String(args?.chat_id ?? this.creds.ownerChatId);   // edits, new side chats and jobs follow the owner's switch
     let on: boolean;
-    try { on = !!(await this.state(chat, true)).on; }
+    try { const s = await this.state(chat, true); if (s.held) throw new HeldError(); on = !!s.on; }
     catch (e: any) {
+      if (e instanceof HeldError) throw e;
       if ((this.knownOn.get(chat) ?? this.st?.on?.[chat] ?? savedOn(chat)) !== true)
         throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
       on = true;
