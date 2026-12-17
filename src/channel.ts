@@ -15,7 +15,7 @@ import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.13";
+const PLUGIN_VERSION = "0.9.14";
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -26,6 +26,13 @@ function extractMessages(r: any): any[] {
   if (Array.isArray(r)) return r;
   if (Array.isArray(r?.messages)) return r.messages;
   return [];
+}
+
+// A message row from the server. "decision" marks the owner's answer to a group request, which this plugin
+// makes itself (gr.takeDecisions); a row from the server never carries it.
+function serverRow(m: any): any {
+  if (m && typeof m === "object") delete m.decision;
+  return m;
 }
 
 // BlueChatBox accepts at most 4000 characters per message. Longer replies are split, at a paragraph,
@@ -760,7 +767,7 @@ export const bluechatboxPlugin: any = {
               try {
               if (seen.has(id)) return; seen.add(id); if (seen.size > 2000) seen.clear();
               if (m.side_chat && sc.side.on && !sc.side.chats.has(m.chat_id)) await sc.refreshChats(client, signal); // started since the last look
-              const group = gr.isGroup(m);
+              const group = gr.isGroup(m) && !sc.isOwnerChat(m.chat_id);   // a chat known here as the owner's is never a group, whatever the server says
               if (!group && !sc.isOwnerChat(m.chat_id)) return;       // the owner's chats, and groups
               const chatId: string = m.chat_id;
               const isSide = !group && chatId !== creds.ownerChatId;
@@ -1076,7 +1083,7 @@ export const bluechatboxPlugin: any = {
             if (typeof (r as any)?.reactions_after === "number" && (r as any).reactions_after !== creds.reactionsAfter) {
               creds.reactionsAfter = (r as any).reactions_after; try { saveCreds(creds); } catch {}
             }
-            for (const m of [...extractMessages(r), ...gr.takeDecisions().map(d => ({ ...d, chat_kind: "group", decision: true, sender: { user_id: d.requester.userId, name: d.requester.name }, from_owner: false }))]) {
+            for (const m of [...extractMessages(r).map(serverRow), ...gr.takeDecisions().map(d => ({ ...d, chat_kind: "group", decision: true, sender: { user_id: d.requester.userId, name: d.requester.name }, from_owner: false }))]) {
               // Move past this message in memory now, but save that to disk only once it's handled: if the
               // gateway stops or crashes while answering, the message is answered after the restart.
               if (m.chat_id) after[m.chat_id] = Math.max(after[m.chat_id] ?? 0, m.seq ?? 0);
