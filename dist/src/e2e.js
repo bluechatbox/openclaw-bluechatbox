@@ -492,6 +492,7 @@ class E2e {
     return st?.on?.[main] === true ? Number(st?.gen?.[main] ?? 0) : void 0;
   }
   async guardOff(chatId, s) {
+    if (!s?.group_chat_id && chatId !== this.creds.ownerChatId && !this.isPairChat(chatId)) return s;
     const main = String(s?.group_chat_id ?? this.creds.ownerChatId ?? chatId);
     if (s?.on) {
       if (this.st) {

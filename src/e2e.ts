@@ -451,6 +451,8 @@ export class E2e {
   }
 
   private async guardOff(chatId: string, s: ChatState): Promise<ChatState> {
+    // Not a chat of the pair (a group chat with other people): the pair's switch isn't about it.
+    if (!s?.group_chat_id && chatId !== this.creds.ownerChatId && !this.isPairChat(chatId)) return s;
     const main = String(s?.group_chat_id ?? this.creds.ownerChatId ?? chatId);
     if (s?.on) {
       if (this.st) {
