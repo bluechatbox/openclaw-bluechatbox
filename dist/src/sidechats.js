@@ -87,6 +87,13 @@ function chatFromSessionKey(sessionKey) {
   const m = /:thread:([0-9a-f-]{36})$/i.exec(String(sessionKey ?? ""));
   return m && isOwnerChat(m[1]) ? m[1] : void 0;
 }
+function isOwnerSession(cfg, sessionKey) {
+  if (!side.mainChatId) return false;
+  const main = sessionKeyFor(cfg, side.mainChatId).sessionKey?.toLowerCase();
+  const key = sessionKey.toLowerCase();
+  if (!main) return false;
+  return key === main || !!chatFromSessionKey(key) && key.replace(/:thread:[0-9a-f-]{36}$/, "") === main;
+}
 function sessionKeyFor(cfg, chatId) {
   const R = routingSdk;
   if (typeof R.resolveAgentRoute !== "function") return {};
@@ -353,6 +360,7 @@ export {
   findListedJob,
   isChatId,
   isOwnerChat,
+  isOwnerSession,
   isSideChat,
   jobOwnerChat,
   jobsInChat,

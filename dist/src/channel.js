@@ -14,7 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.14";
+const PLUGIN_VERSION = "0.9.15";
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -254,17 +254,22 @@ async function sendWithReply(c, chatId, content, replyTo, signal, buttons, strea
   }
   return last;
 }
-async function sendOneFile(c, chatId, src, caption) {
+class NotForGroup extends Error {
+  constructor() {
+    super("I can only share files from my computer here when my owner asks for them.");
+  }
+}
+async function sendOneFile(c, chatId, src, caption, from) {
   if (caption) caption = bcbBullets(caption);
   if (caption && caption.length > MAX_MSG) {
-    const r = await sendOneFile(c, chatId, src);
+    const r = await sendOneFile(c, chatId, src, void 0, from);
     await sendWithReply(c, chatId, caption);
     return r;
   }
   if (/^https?:/i.test(src)) {
     return await c.call("send_file", { chat_id: chatId, url: src, ...caption ? { caption } : {} });
   }
-  if (gr.nonOwnerTurnIn(chatId)) throw new Error("Only your owner can have you send files from this computer in a group.");
+  if (!sc.isOwnerChat(chatId) && chatId !== loadCreds()?.ownerChatId && !gr.ownerFileTurn(chatId, from.sessionKey, (k) => sc.isOwnerSession(from.cfg, k))) throw new NotForGroup();
   const f = readLocalFile(src.replace(/^file:\/\//, ""));
   return await c.call("send_file", { chat_id: chatId, data_base64: f.data, filename: f.filename, ...f.mime ? { mime_type: f.mime } : {}, ...caption ? { caption } : {} });
 }
@@ -336,7 +341,7 @@ const basePlugin = createChatChannelPlugin({
         const files = payloadMedia(out);
         const chat = chatFor(ctx, creds);
         let r;
-        for (let i = 0; i < files.length; i++) r = await sendOneFile(c, chat, files[i], i === 0 && !buttons && text.trim() ? text : void 0);
+        for (let i = 0; i < files.length; i++) r = await sendOneFile(c, chat, files[i], i === 0 && !buttons && text.trim() ? text : void 0, ctx);
         if (text.trim() && (buttons || !files.length)) r = await sendWithReply(c, chat, text, ctx.replyToId ?? out.replyToId, void 0, buttons);
         return { channel: ID, messageId: String(messageIdOf(r) ?? Date.now()) };
       }
@@ -365,7 +370,7 @@ const basePlugin = createChatChannelPlugin({
         const c = new BcbClient(creds);
         const src = params.filePath ?? params.mediaPath ?? params.path ?? params.mediaUrl ?? params.url;
         if (!src) throw new Error("BlueChatBox sendMedia got no file or URL");
-        const r = await sendOneFile(c, chatFor(params, creds), String(src), params.text || params.caption || void 0);
+        const r = await sendOneFile(c, chatFor(params, creds), String(src), params.text || params.caption || void 0, params);
         return { messageId: String(r?.message?.id ?? r?.id ?? Date.now()) };
       }
     }
@@ -1247,13 +1252,21 @@ ${body}`;
                     await finishStream();
                     const caption = onScreen ? "" : t;
                     const failed = [];
+                    let refused = "";
                     for (let i = 0; i < files.length; i++) {
                       try {
-                        await sendOneFile(client, chatId, files[i], i === 0 && caption.trim() ? caption : void 0);
+                        await sendOneFile(client, chatId, files[i], i === 0 && caption.trim() ? caption : void 0, { cfg: ctx.cfg, sessionKey: group ? groupSession : void 0 });
                       } catch (e) {
+                        if (e instanceof NotForGroup) {
+                          refused = e.message;
+                          continue;
+                        }
                         failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`);
                       }
                     }
+                    if (refused) await sendText(caption.trim() ? `${caption}
+
+${refused}` : refused);
                     if (failed.length) await sendText(`${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`);
                   })();
                 } finally {
@@ -1350,8 +1363,10 @@ ${body}`;
   }
 };
 const _chatFor = chatFor;
+const _sendOneFile = sendOneFile;
 export {
   _chatFor,
+  _sendOneFile,
   bcbBullets,
   bluechatboxPlugin,
   dbg,

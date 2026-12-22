@@ -126,6 +126,12 @@ function nonOwnerTurnIn(chatId) {
   for (const r of state.runs.values()) if (r.chatId === chatId && !r.fromOwner) return true;
   return false;
 }
+function ownerFileTurn(chatId, sessionKey, isOwnerSession) {
+  if (!sessionKey || nonOwnerTurnIn(chatId)) return false;
+  const run = state.runs.get(String(sessionKey));
+  if (run) return run.fromOwner;
+  return !groupChatOf(sessionKey) && isOwnerSession(String(sessionKey));
+}
 function anyNonOwnerTurn() {
   for (const r of state.runs.values()) if (!r.fromOwner) return true;
   return false;
@@ -256,6 +262,7 @@ export {
   noteSeen,
   noteSent,
   onEvent,
+  ownerFileTurn,
   sentHere,
   setup,
   startRun,

@@ -91,6 +91,14 @@ export function chatFromSessionKey(sessionKey?: string): string | undefined {
   const m = /:thread:([0-9a-f-]{36})$/i.exec(String(sessionKey ?? ""));
   return m && isOwnerChat(m[1]) ? m[1] : undefined;
 }
+/** Whether a session is the owner's private conversation: their main chat's, or one of their side chats'. */
+export function isOwnerSession(cfg: any, sessionKey: string): boolean {
+  if (!side.mainChatId) return false;
+  const main = sessionKeyFor(cfg, side.mainChatId).sessionKey?.toLowerCase();
+  const key = sessionKey.toLowerCase();
+  if (!main) return false;
+  return key === main || (!!chatFromSessionKey(key) && key.replace(/:thread:[0-9a-f-]{36}$/, "") === main);
+}
 export function sessionKeyFor(cfg: any, chatId: string): { agentId?: string; sessionKey?: string } {
   const R: any = routingSdk;
   if (typeof R.resolveAgentRoute !== "function") return {};

@@ -158,6 +158,15 @@ export function nonOwnerTurnIn(chatId: string): boolean {
   for (const r of state.runs.values()) if (r.chatId === chatId && !r.fromOwner) return true;
   return false;
 }
+/** Whether a file from this computer may go into a group: only on the owner's word, known for certain. That is
+ *  the group run the owner started, or the owner's private session naming the group. A send with nobody known
+ *  behind it (a scheduled job, something OpenClaw does after a run ended) doesn't count. */
+export function ownerFileTurn(chatId: string, sessionKey: string | undefined, isOwnerSession: (key: string) => boolean): boolean {
+  if (!sessionKey || nonOwnerTurnIn(chatId)) return false;
+  const run = state.runs.get(String(sessionKey));
+  if (run) return run.fromOwner;
+  return !groupChatOf(sessionKey) && isOwnerSession(String(sessionKey));
+}
 /** Whether any group run now going on was started by someone other than the owner. */
 export function anyNonOwnerTurn(): boolean {
   for (const r of state.runs.values()) if (!r.fromOwner) return true;
