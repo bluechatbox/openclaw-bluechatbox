@@ -73,7 +73,7 @@ export async function start(extra = {}) {
     plugins: { load: { paths: [process.env.PLUGIN_DIR ?? root] }, entries: { bluechatbox: { enabled: true }, bonjour: { enabled: false } } }, channels: { bluechatbox: { enabled: true } },
     models: { providers: { sim: { baseUrl: `http://127.0.0.1:${pm}/v1`, apiKey: "sim", api: "openai-completions", models: [{ id: "m1", name: "m1", contextWindow: 200000, maxTokens: 8000, input: ["text"], reasoning: false, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }] } } },
     agents: { defaults: { model: { primary: "sim/m1" }, workspace: path.join(state, "workspace") } },
-    tools: { exec: { host: "gateway", security: "allowlist", ask: "always" } },
+    tools: { toolSearch: false, exec: { host: "gateway", security: "allowlist", ask: "always" } },
     gateway: { mode: "local", port, bind: "loopback", auth: { mode: "token", token: "sim" } },
     commands: { ownerAllowFrom: [`bluechatbox:${MAIN}`] }, ...extra,
   };
@@ -108,6 +108,8 @@ await start();
 console.log(`gateway up (${at()})`);
 setScript(async ms => {
   const last = ms[ms.length - 1], u = lastUser(ms);
+  if (last.role !== "tool" && /plan dinner/.test(u)) return { tool: "ask_user", args: { questions: [{ id: "cuisine", header: "Dinner", question: "Which food do you feel like tonight?", options: [{ label: "Italian (Recommended)", description: "The place on Main Street" }, { label: "Thai" }] }] } };
+  if (last.role !== "tool" && /plan a trip/.test(u)) return { tool: "ask_user", args: { questions: [{ id: "where", header: "Where", question: "Where to?", options: [{ label: "Sea" }, { label: "Mountains" }] }, { id: "when", header: "When", question: "When?", options: [{ label: "June" }, { label: "July" }] }] } };
   if (/Tuesday/.test(u) && ms.some(m => m.role === "tool" && /slow-done/.test(textOf(m)))) return { text: "NOTED Tuesday, after the slow job" };
   if (last.role === "tool") return { text: `RESULT ${textOf(last).slice(0, 200)}` };
   if (last.role !== "tool" && ms.slice(-5).some(m => m.role === "tool" && /may have had side effects/.test(textOf(m)))) return { text: "RESUMED the slow job" };
@@ -168,10 +170,27 @@ k = from(); await slow(); t = Date.now(); say("stop");
 check(await until(() => log.slice(k).find(l => /abort|stop/i.test(l.text) && !l.buttons), 5000), `"stop" is heard while a task runs (${((Date.now() - t) / 1000).toFixed(1)} s)`);
 await sleep(7000); check(!said(/RESULT|NOTED/, k), "...and the task doesn't finish");
 
+// A question from the agent: buttons, and the agent waits for the answer.
+k = from(); say("help me plan dinner"); let q = await until(() => log.slice(k).find(l => /Which food/.test(l.text)));
+check(q?.buttons?.map(b => b.label).join() === "Italian (Recommended),Thai" && q.buttons.every(b => b.reply === b.label), "a question: one button per choice, and a tap says the choice's own words");
+check(q?.text === "Which food do you feel like tonight?\n\n• Italian (Recommended): The place on Main Street\n• Thai\n\nOr type your own answer.", "...with what the choices mean, and nothing about numbers");
+k = from(); say("Thai"); check(await until(() => said(/RESULT[\s\S]*Thai/, k), 9000), "...a tap answers it, and the task goes on");
+await sleep(800); check(log.slice(k).length === 1, "...with one reply");
+k = from(); say("help me plan dinner"); await until(() => log.slice(k).find(l => /Which food/.test(l.text))); k = from(); say("Greek, near the park");
+check(await until(() => said(/RESULT[\s\S]*Greek, near the park/, k), 9000), "...an answer of your own works too");
+k = from(); say("help me plan dinner"); await until(() => log.slice(k).find(l => /Which food/.test(l.text))); k = from(); say("stop");
+check(await until(() => said(/abort/i, k), 5000) && !said(/RESULT/, k), "...and so does stop");
+k = from(); say("help me plan a trip"); q = await until(() => log.slice(k).find(l => /Where to/.test(l.text)));
+check(q && !q.buttons && /June/.test(q.text), "several questions at once: as text"); k = from(); say("1. Sea\n2. July");
+check(await until(() => said(/RESULT[\s\S]*Sea[\s\S]*July/, k), 9000), "...answered in one message");
+await sleep(800);
+
 // A group: a friend's message waits for the owner's request to be done, and never joins it.
 k = from(); say("Claw, think it over", { chat: GROUP }); await sleep(1500); say("Claw, a question from a friend", { chat: GROUP, from: FRIEND, name: "Sam" });
 check(await until(() => said(/FRIEND answered/, k), 20000), "a group: both people are answered");
 const order = log.slice(k).filter(l => /THOUGHT|FRIEND/.test(l.text)).map(l => l.text.split(" ")[0]);
+k = from(); say("Claw, help me plan dinner", { chat: GROUP });
+check(await until(() => log.slice(k).find(l => l.chat === GROUP && /RESULT[\s\S]*in your reply/.test(l.text)), 9000) && !said(/Which food/, k), "a group: the agent is told to ask in its reply, and nobody waits");
 check(order.join() === "THOUGHT,FRIEND" && !calls.some(c => { const u = lastUser(c.messages); return /think it over/.test(u) && /from a friend/.test(u); }), "...one after the other, never as one task");
 
 // A command that needs an OK, asked for in a group: the card goes to the owner's own chat, never to the group.

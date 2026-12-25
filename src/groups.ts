@@ -199,6 +199,9 @@ const NOT_AN_ACTION = new Set(["tool_search"]);
 export async function gate(event: any, ctx: any): Promise<{ block: true; blockReason: string } | undefined> {
   const run = ctx?.sessionKey ? state.runs.get(String(ctx.sessionKey)) : undefined;
   const tool = String(event?.toolName ?? "");
+  // Waiting for one person's answer would hold up everyone else in the group, so a question there is an ordinary reply.
+  if (tool === "ask_user" && (run || groupChatOf(ctx?.sessionKey)))
+    return { block: true, blockReason: "Don't wait for an answer in a group. Ask your question in your reply, with the choices in it; their answer comes as a new message." };
   if (!run) {
     // A group session with no message behind it (a scheduled job, a follow-up OpenClaw starts on its own):
     // nobody's request to check, so only talking in that group goes through.

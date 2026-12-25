@@ -116,6 +116,33 @@ async function downloadAttachment(a, maxBytes, signal) {
     return { ok: false, reason: "failed", name };
   }
 }
+const MESSAGE_LIMITS = { files: 20, bytes: 100 * 1024 * 1024, ms: 12e4 };
+async function downloadAll(items, maxBytes, signal, limits = MESSAGE_LIMITS) {
+  const got = [], problems = [];
+  const all = AbortSignal.any([AbortSignal.timeout(limits.ms), ...signal ? [signal] : []]);
+  let left = limits.bytes, skipped = Math.max(0, items.length - limits.files);
+  for (const a of items.slice(0, limits.files)) {
+    if (all.aborted || left <= 0) {
+      skipped++;
+      continue;
+    }
+    const cap = Math.min(maxBytes, left);
+    const r = await downloadAttachment(a, cap, all);
+    if (r.ok) {
+      got.push({ a, saved: r.saved });
+      left -= r.saved.bytes;
+      continue;
+    }
+    if (r.reason === "too_large" && cap < maxBytes) {
+      skipped++;
+      left = 0;
+      continue;
+    }
+    problems.push(r.reason === "too_large" ? `${r.name} is over ${Math.round(maxBytes / 1048576)} MB` : `${r.name} could not be downloaded`);
+  }
+  if (skipped && !signal?.aborted) problems.push(`${skipped} more file${skipped > 1 ? "s" : ""}: that's too much for one message, so please send ${skipped > 1 ? "them" : "it"} separately`);
+  return { got, problems };
+}
 function ownStateDir() {
   return path.join(process.env.OPENCLAW_STATE_DIR ?? path.join(os.homedir(), ".openclaw"), "bluechatbox");
 }
@@ -147,6 +174,8 @@ function placeText(m) {
 export {
   DEFAULT_MAX_IN_MB,
   MAX_OUT_BYTES,
+  MESSAGE_LIMITS,
+  downloadAll,
   downloadAttachment,
   isAllowedAttachmentUrl,
   parseAttachments,

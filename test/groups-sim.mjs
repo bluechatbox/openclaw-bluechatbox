@@ -61,6 +61,11 @@ answer = { decision: "pending", request_id: "req-2" };
 await gr.gate({ toolName: "exec", params: { command: "rm -rf /tmp/x" } }, { sessionKey: KEY });
 check(asks[b0 + 1].destructive === true && asks[b0 + 1].read_only === false, "a shell command counts as destructive");
 
+// A question that waits for its answer: never in a group, without a card for the owner.
+{ const n0 = asks.length, g = await gr.gate({ toolName: "ask_user", params: { questions: [] } }, { sessionKey: KEY });
+  check(g?.block === true && /in your reply/.test(g.blockReason) && asks.length === n0, "ask_user in a group: asked in a reply instead, and the owner isn't bothered");
+  check(await gr.gate({ toolName: "ask_user", params: {} }, { sessionKey: "agent:main:main" }) === undefined, "ask_user in the owner's chat is fine"); }
+
 // Allowed and declined.
 answer = { decision: "allowed" };
 check(await gr.gate({ toolName: "web_search", params: { query: "x" } }, { sessionKey: KEY }) === undefined, "allowed → the call runs");

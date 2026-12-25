@@ -112,6 +112,25 @@ export async function downloadAttachment(a: Attachment, maxBytes: number, signal
   }
 }
 
+// One message's files together: how many, how much, and how long, so no message can keep a chat waiting or fill the disk.
+export const MESSAGE_LIMITS = { files: 20, bytes: 100 * 1024 * 1024, ms: 120_000 };
+export async function downloadAll(items: Attachment[], maxBytes: number, signal?: AbortSignal, limits = MESSAGE_LIMITS): Promise<{ got: { a: Attachment; saved: Extract<DownloadResult, { ok: true }>["saved"] }[]; problems: string[] }> {
+  const got: any[] = [], problems: string[] = [];
+  const all = AbortSignal.any([AbortSignal.timeout(limits.ms), ...(signal ? [signal] : [])]);
+  let left = limits.bytes, skipped = Math.max(0, items.length - limits.files);
+  for (const a of items.slice(0, limits.files)) {
+    if (all.aborted || left <= 0) { skipped++; continue; }
+    const cap = Math.min(maxBytes, left);
+    const r = await downloadAttachment(a, cap, all);
+    if (r.ok) { got.push({ a, saved: r.saved }); left -= r.saved.bytes; continue; }
+    // Too big for what's left of this message, though not for a file on its own.
+    if (r.reason === "too_large" && cap < maxBytes) { skipped++; left = 0; continue; }
+    problems.push(r.reason === "too_large" ? `${r.name} is over ${Math.round(maxBytes / 1048576)} MB` : `${r.name} could not be downloaded`);
+  }
+  if (skipped && !signal?.aborted) problems.push(`${skipped} more file${skipped > 1 ? "s" : ""}: that's too much for one message, so please send ${skipped > 1 ? "them" : "it"} separately`);
+  return { got, problems };
+}
+
 // Never upload this plugin's own sign-in files, however a path reaches us (symlinks included).
 function ownStateDir(): string {
   return path.join(process.env.OPENCLAW_STATE_DIR ?? path.join(os.homedir(), ".openclaw"), "bluechatbox");

@@ -5,7 +5,7 @@ import * as routingSdk from "openclaw/plugin-sdk/routing";
 import * as outboundSdk from "openclaw/plugin-sdk/channel-outbound";
 import * as payloadSdk from "openclaw/plugin-sdk/reply-payload";
 import * as systemEventSdk from "openclaw/plugin-sdk/system-event-runtime";
-import { parseAttachments, downloadAttachment, readLocalFile, DEFAULT_MAX_IN_MB, placeText } from "./media.js";
+import { parseAttachments, downloadAll, readLocalFile, DEFAULT_MAX_IN_MB, placeText } from "./media.js";
 import { E2e } from "./e2e.js";
 import { BcbClient, loadCreds, saveCreds } from "./client.js";
 import { lastInbound } from "./tools.js";
@@ -16,7 +16,7 @@ import * as ap from "./approvals.js";
 import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.16";
+const PLUGIN_VERSION = "0.9.17";
 const isStop = (t) => {
   try {
     return commandSdk.isAbortRequestText?.(t) === true;
@@ -79,7 +79,8 @@ function bcbBullets(text) {
 }
 function toolStatus(name) {
   const n = String(name ?? "").toLowerCase();
-  if (!n || /bluechatbox|^message$|react|send_message|todo|clarify|ask_?user/.test(n)) return void 0;
+  if (/ask_?user/.test(n)) return "Waiting for your answer";
+  if (!n || /bluechatbox|^message$|react|send_message|todo|clarify/.test(n)) return void 0;
   if (/web_?search|search_?web|^search$|google|brave|tavily|perplexity/.test(n)) return "Searching the web";
   if (/fetch|browser|browse|navigate|web_extract|scrape|crawl|url/.test(n)) return "Reading a web page";
   if (/image_gen|generate_image|imagine|dall|draw/.test(n)) return "Making an image";
@@ -176,8 +177,21 @@ function withChoices(text, buttons) {
 
 ${lines.join("\n")}`;
 }
+function questionText(out) {
+  const blocks = out?.presentation?.blocks ?? [];
+  const buttons = blocks.filter((b) => b?.type === "buttons").flatMap((b) => b.buttons ?? []);
+  if (!out?.channelData?.askUser?.questionId) return void 0;
+  if (!buttons.some((b) => b?.action?.type === "question"))
+    return String(out?.text ?? "").replace(/Reply by number or question id\..*$/s, "Answer in one message, one line per question.");
+  const [question, choices] = blocks.filter((b) => b?.type === "text").map((b) => String(b.text ?? "").trim());
+  if (!question) return void 0;
+  const lines = String(choices ?? "").split("\n").filter((l) => /^- /.test(l)).map((l) => `\u2022 ${l.slice(2)}`);
+  const own = buttons.some((b) => b?.action?.intent === "custom-input") ? "Or type your own answer." : "";
+  const link = buttons.find((b) => b?.action?.type === "url")?.action?.url;
+  return [question, link, lines.join("\n"), own].filter(Boolean).join("\n\n");
+}
 function presentationText(out) {
-  const text = String(out?.text ?? "");
+  const text = questionText(out) ?? String(out?.text ?? "");
   if (!out?.presentation || text.trim()) return text;
   try {
     return renderMessagePresentationFallbackText({ presentation: out.presentation, text }) || text;
@@ -356,7 +370,7 @@ const basePlugin = createChatChannelPlugin({
         const buttons = presentationButtons({ presentation });
         if (!buttons) return null;
         const rest = { ...presentation, blocks: (presentation?.blocks ?? []).filter((b) => b?.type !== "buttons") };
-        let text = String(payload?.text ?? "").trim();
+        let text = (questionText({ ...payload, presentation }) ?? String(payload?.text ?? "")).trim();
         if (!text && rest.blocks.length) {
           try {
             text = renderMessagePresentationFallbackText({ presentation: rest }) ?? "";
@@ -422,6 +436,8 @@ const bluechatboxPlugin = {
   // Tells the agent it can send buttons here.
   agentPrompt: {
     ...basePlugin.agentPrompt,
+    questionInputMode: "buttons",
+    // OpenClaw's ask_user: a question with choices, and the agent waits for the answer
     messageToolCapabilities: () => ["inlineButtons"],
     messageToolHints: () => [
       sc.side.on ? "Your BlueChatBox chats with your owner are the main chat and any side chats (one per topic); groups have other people in them. Leave the target empty to act on the chat you're in." : "Your BlueChatBox chat with your owner is private; groups have other people in them. For read, delete, pin, unpin, list-pins and poll, leave the target empty: they act on the chat you're in.",
@@ -1032,13 +1048,8 @@ ${card}` : card;
           const joined = others();
           working.add(task);
           taskIdOf.set(id, task.id);
-          const inputs = [];
-          const problems = [];
-          for (const a of items) {
-            const r = await downloadAttachment(a, maxIn, signal);
-            if (r.ok) inputs.push({ path: r.saved.path, contentType: r.saved.contentType, fileName: r.saved.fileName, width: a.width, height: a.height, messageId: String(m.id ?? "") || void 0 });
-            else problems.push(r.reason === "too_large" ? `${r.name} is over ${Math.round(maxIn / 1048576)} MB` : `${r.name} could not be downloaded`);
-          }
+          const { got, problems } = await downloadAll(items, maxIn, AbortSignal.any([signal, task.abort.signal]));
+          const inputs = got.map(({ a, saved }) => ({ path: saved.path, contentType: saved.contentType, fileName: saved.fileName, width: a.width, height: a.height, messageId: String(m.id ?? "") || void 0 }));
           if (problems.length) {
             try {
               await client.call("send_message", { chat_id: chatId, content: `I couldn't open: ${problems.join("; ")}.`, reply_to: id });
@@ -1084,7 +1095,7 @@ ${card}` : card;
           const typingTimer = setInterval(() => {
             if (Date.now() - typingStarted < 18e4) void typing.set(true, signal);
           }, 4e3);
-          const stream = { id: void 0, text: "", edits: 0, at: 0 };
+          const stream = { id: void 0, text: "", edits: 0, at: 0, after: void 0 };
           const finishStream = async () => {
             if (stream.id && stream.edits > 0) {
               try {
@@ -1344,6 +1355,7 @@ ${m.your_person_instructions}]
                         await sendText(body, buttons);
                         return;
                       }
+                      if (stream.id && stream.after !== lastInbound.byChat[chatId]) await finishStream();
                       if (stream.id && Date.now() - stream.at < 6e4) {
                         const combined = `${stream.text}
 
@@ -1370,6 +1382,7 @@ ${body}`;
                       stream.text = body;
                       stream.edits = 0;
                       stream.at = Date.now();
+                      stream.after = lastInbound.byChat[chatId];
                       return;
                     }
                     if (finishing) await finishing;
@@ -1519,6 +1532,7 @@ export {
   dbg,
   noteModelCall,
   presentationButtons,
+  questionText,
   splitText,
   stripMediaLines,
   toolStatus,

@@ -5,7 +5,7 @@ import * as routingSdk from "openclaw/plugin-sdk/routing";
 import * as outboundSdk from "openclaw/plugin-sdk/channel-outbound";
 import * as payloadSdk from "openclaw/plugin-sdk/reply-payload";
 import * as systemEventSdk from "openclaw/plugin-sdk/system-event-runtime";
-import { parseAttachments, downloadAttachment, readLocalFile, DEFAULT_MAX_IN_MB, placeText } from "./media.js";
+import { parseAttachments, downloadAll, readLocalFile, DEFAULT_MAX_IN_MB, placeText } from "./media.js";
 import { E2e } from "./e2e.js";
 import { BcbClient, loadCreds, saveCreds } from "./client.js";
 import { lastInbound } from "./tools.js";
@@ -17,7 +17,7 @@ import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.16";
+const PLUGIN_VERSION = "0.9.17";
 
 // "stop", "/stop", "please stop"… in the languages OpenClaw knows.
 const isStop = (t: string) => { try { return (commandSdk as any).isAbortRequestText?.(t) === true; } catch { return false; } };
@@ -91,7 +91,8 @@ export function bcbBullets(text: string): string {
 // What the agent is doing, shown beside the typing dots ("Searching the web…"). Up to 40 characters.
 export function toolStatus(name?: string): string | undefined {
   const n = String(name ?? "").toLowerCase();
-  if (!n || /bluechatbox|^message$|react|send_message|todo|clarify|ask_?user/.test(n)) return undefined;
+  if (/ask_?user/.test(n)) return "Waiting for your answer";
+  if (!n || /bluechatbox|^message$|react|send_message|todo|clarify/.test(n)) return undefined;
   if (/web_?search|search_?web|^search$|google|brave|tavily|perplexity/.test(n)) return "Searching the web";
   if (/fetch|browser|browse|navigate|web_extract|scrape|crawl|url/.test(n)) return "Reading a web page";
   if (/image_gen|generate_image|imagine|dall|draw/.test(n)) return "Making an image";
@@ -175,8 +176,24 @@ export function withChoices(text: string, buttons?: Btn[]): string {
   const lines = missing.map(b => b.reply.startsWith("/") ? `• ${b.label}: ${b.reply}` : `• ${b.label}`);
   return `${text.trimEnd()}\n\n${lines.join("\n")}`;
 }
+// A question the agent is waiting on (OpenClaw's ask_user). Its own text is written for typing a number back; here the
+// choices are buttons, and a tap sends the choice's words, which OpenClaw takes as the answer. So does anything typed.
+export function questionText(out: any): string | undefined {
+  const blocks: any[] = out?.presentation?.blocks ?? [];
+  const buttons: any[] = blocks.filter(b => b?.type === "buttons").flatMap(b => b.buttons ?? []);
+  if (!out?.channelData?.askUser?.questionId) return undefined;
+  if (!buttons.some(b => b?.action?.type === "question"))   // several questions, or several answers: as text
+    return String(out?.text ?? "").replace(/Reply by number or question id\..*$/s, "Answer in one message, one line per question.");
+  const [question, choices] = blocks.filter(b => b?.type === "text").map(b => String(b.text ?? "").trim());
+  if (!question) return undefined;
+  // The choices as OpenClaw lists them ("- Label: what it means"), without its closing line about how to reply.
+  const lines = String(choices ?? "").split("\n").filter(l => /^- /.test(l)).map(l => `• ${l.slice(2)}`);
+  const own = buttons.some(b => b?.action?.intent === "custom-input") ? "Or type your own answer." : "";
+  const link = buttons.find(b => b?.action?.type === "url")?.action?.url;
+  return [question, link, lines.join("\n"), own].filter(Boolean).join("\n\n");
+}
 function presentationText(out: any): string {
-  const text = String(out?.text ?? "");
+  const text = questionText(out) ?? String(out?.text ?? "");
   // The buttons show natively, so the fallback (which lists them as text) is only for an empty message.
   if (!out?.presentation || text.trim()) return text;
   try { return renderMessagePresentationFallbackText({ presentation: out.presentation, text }) || text; } catch { return text; }
@@ -333,7 +350,7 @@ const basePlugin = createChatChannelPlugin<Account, any, any, 2>({
         const buttons = presentationButtons({ presentation });
         if (!buttons) return null;
         const rest = { ...presentation, blocks: (presentation?.blocks ?? []).filter((b: any) => b?.type !== "buttons") };
-        let text = String(payload?.text ?? "").trim();
+        let text = (questionText({ ...payload, presentation }) ?? String(payload?.text ?? "")).trim();
         if (!text && rest.blocks.length) { try { text = renderMessagePresentationFallbackText({ presentation: rest }) ?? ""; } catch {} }
         if (!text) text = presentation?.title ?? "Choose one:";
         return { ...payload, text, channelData: { ...(payload?.channelData ?? {}), bluechatbox: { buttons } } };
@@ -387,6 +404,7 @@ export const bluechatboxPlugin: any = {
   // Tells the agent it can send buttons here.
   agentPrompt: {
     ...(basePlugin as any).agentPrompt,
+    questionInputMode: "buttons",   // OpenClaw's ask_user: a question with choices, and the agent waits for the answer
     messageToolCapabilities: () => ["inlineButtons"],
     messageToolHints: () => [
       sc.side.on
@@ -900,13 +918,8 @@ export const bluechatboxPlugin: any = {
               const others = () => [...working].some(t => t !== task && t.chat === chatId && !t.done);
               const joined = others();
               working.add(task); taskIdOf.set(id, task.id);
-              const inputs: any[] = [];
-              const problems: string[] = [];
-              for (const a of items) {
-                const r = await downloadAttachment(a, maxIn, signal);
-                if (r.ok) inputs.push({ path: r.saved.path, contentType: r.saved.contentType, fileName: r.saved.fileName, width: a.width, height: a.height, messageId: String(m.id ?? "") || undefined });
-                else problems.push(r.reason === "too_large" ? `${r.name} is over ${Math.round(maxIn / 1048576)} MB` : `${r.name} could not be downloaded`);
-              }
+              const { got, problems } = await downloadAll(items, maxIn, AbortSignal.any([signal, task.abort.signal]));
+              const inputs: any[] = got.map(({ a, saved }) => ({ path: saved.path, contentType: saved.contentType, fileName: saved.fileName, width: a.width, height: a.height, messageId: String(m.id ?? "") || undefined }));
               if (problems.length) {
                 try { await client.call("send_message", { chat_id: chatId, content: `I couldn't open: ${problems.join("; ")}.`, reply_to: id }); } catch {}
               }
@@ -943,7 +956,7 @@ export const bluechatboxPlugin: any = {
               const typingStarted = Date.now();
               const typingTimer = setInterval(() => { if (Date.now() - typingStarted < 180000) void typing.set(true, signal); }, 4000);
               // Streaming: when OpenClaw sends a reply in blocks, grow one message instead of sending several.
-              const stream = { id: undefined as string | undefined, text: "", edits: 0, at: 0 };
+              const stream = { id: undefined as string | undefined, text: "", edits: 0, at: 0, after: undefined as string | undefined };
               const finishStream = async () => {
                 if (stream.id && stream.edits > 0) {
                   try { await client.call("edit_message", { message_id: stream.id, content: stream.text, streaming_done: true }); } catch {}
@@ -1104,6 +1117,8 @@ export const bluechatboxPlugin: any = {
                     await liveFinish();
                     if (buttons) { await finishStream(); await sendText(body, buttons); return; }
                     // A further block of the same reply, soon after the last one: add it to that message.
+                    // Not when the owner has written since: what comes next belongs below their words.
+                    if (stream.id && stream.after !== lastInbound.byChat[chatId]) await finishStream();
                     if (stream.id && Date.now() - stream.at < 60000) {
                       const combined = `${stream.text}\n\n${body}`;
                       if (combined.length <= MAX_MSG) {
@@ -1117,7 +1132,7 @@ export const bluechatboxPlugin: any = {
                     }
                     if (body.length > MAX_MSG) { await finishStream(); await sendText(body); return; }
                     const r = await sendText(body);
-                    stream.id = messageIdOf(r); stream.text = body; stream.edits = 0; stream.at = Date.now();
+                    stream.id = messageIdOf(r); stream.text = body; stream.edits = 0; stream.at = Date.now(); stream.after = lastInbound.byChat[chatId];
                     return;
                   }
                   if (finishing) await finishing;

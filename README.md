@@ -26,12 +26,14 @@ The plugin runs inside the OpenClaw gateway, so the gateway needs to be running 
 - `openclaw bluechatbox disconnect` forgets the sign-in on this computer. To delete the agent itself, use Settings → AI Agents → Remove Agent in BlueChatBox.
 
 ## Status
-Text, photos and files work in both directions, with streaming replies and tap buttons. Incoming attachments follow OpenClaw's media limit (16 MB by default); files your agent sends are limited to 10 MB. Includes a short skill that teaches your agent how to chat well on BlueChatBox.
+Text, photos and files work in both directions, with streaming replies and tap buttons. Incoming attachments follow OpenClaw's media limit (16 MB each by default), up to 20 files and 100 MB in one message; files your agent sends are limited to 10 MB. Includes a short skill that teaches your agent how to chat well on BlueChatBox.
 
 - 🔒 **End-to-end encryption:** messages, photos and files are encrypted on your devices and on the computer running your agent. The encryption library is open source, and its builds are signed so anyone can check them. See [End-to-end encryption](#end-to-end-encryption).
 
 ## Streaming and buttons
 Replies stream into one message that grows as your agent writes. When your agent offers choices, they show as buttons you can tap (up to 6); a tap sends that choice as your reply.
+
+When your agent needs you to decide something in the middle of a task, it asks in your chat and waits: tap a choice, or type your own answer, and it carries on with that.
 
 When OpenClaw needs your OK for something (running a command, say), a card appears in your chat with the whole command and the buttons Allow once and Don't allow (and Always allow, when OpenClaw offers it). Tap one and the agent carries on right away; the card then says what you chose. If a group asked for it, the card still comes to your own chat with the agent, never to the group.
 

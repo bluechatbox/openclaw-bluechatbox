@@ -151,6 +151,8 @@ const NOT_AN_ACTION = /* @__PURE__ */ new Set(["tool_search"]);
 async function gate(event, ctx) {
   const run = ctx?.sessionKey ? state.runs.get(String(ctx.sessionKey)) : void 0;
   const tool = String(event?.toolName ?? "");
+  if (tool === "ask_user" && (run || groupChatOf(ctx?.sessionKey)))
+    return { block: true, blockReason: "Don't wait for an answer in a group. Ask your question in your reply, with the choices in it; their answer comes as a new message." };
   if (!run) {
     const g = groupChatOf(ctx?.sessionKey);
     if (!g || NOT_AN_ACTION.has(tool) || isTalk(tool, event?.params, g)) return void 0;
