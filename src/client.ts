@@ -11,6 +11,7 @@ export type Creds = {
   // The owner message being answered, so a crash mid-reply is retried (at most twice) after a restart.
   inflight?: { id: string; tries: number };   // before 0.9.0: one message at a time
   inflights?: Record<string, number>;
+  doneAhead?: Record<string, number[]>;   // messages answered while an earlier one in that chat still wasn't
   baseUrl: string;
   refreshToken: string;
   accessToken?: string;

@@ -1,5 +1,5 @@
 import { defineChannelPluginEntry } from "openclaw/plugin-sdk/channel-core";
-import { bluechatboxPlugin } from "./src/channel.js";
+import { bluechatboxPlugin, noteModelCall } from "./src/channel.js";
 import { connect, status, disconnect } from "./src/connect.js";
 import { registerBluechatboxTools } from "./src/tools.js";
 import { gate } from "./src/groups.js";
@@ -13,6 +13,7 @@ export default defineChannelPluginEntry({
     registerBluechatboxTools(api);
     // Groups: a tool call in a turn someone other than the owner started asks the owner first (ask_owner).
     if (typeof api.on === "function") api.on("before_tool_call", (event: any, ctx: any) => gate(event, ctx), { timeoutMs: 12000 });
+    if (typeof api.on === "function") try { api.on("model_call_started", (_event: any, ctx: any) => noteModelCall(ctx)); } catch {}   // an older OpenClaw may not know it
   },
   registerCliMetadata(api: any) {
     api.registerCli(({ program }: any) => {

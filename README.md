@@ -31,7 +31,9 @@ Text, photos and files work in both directions, with streaming replies and tap b
 - 🔒 **End-to-end encryption:** messages, photos and files are encrypted on your devices and on the computer running your agent. The encryption library is open source, and its builds are signed so anyone can check them. See [End-to-end encryption](#end-to-end-encryption).
 
 ## Streaming and buttons
-Replies stream into one message that grows as your agent writes. When your agent offers choices or needs an approval, they show as buttons you can tap (up to 6); a tap sends that choice as your reply.
+Replies stream into one message that grows as your agent writes. When your agent offers choices, they show as buttons you can tap (up to 6); a tap sends that choice as your reply.
+
+When OpenClaw needs your OK for something (running a command, say), a card appears in your chat with the whole command and the buttons Allow once and Don't allow (and Always allow, when OpenClaw offers it). Tap one and the agent carries on right away; the card then says what you chose. If a group asked for it, the card still comes to your own chat with the agent, never to the group.
 
 If you didn't have an owner set in OpenClaw before, `connect` lists your BlueChatBox chat as the owner (`commands.ownerAllowFrom`), so owner-only commands such as `/login` work from the app.
 
@@ -62,7 +64,7 @@ When BlueChatBox offers side chats on your account (a New Chat button in your ag
 - Your agent can suggest a new chat for a big topic (the `bluechatbox_new_chat` tool). By default you get Move / Stay here buttons first; Chat Info lets you allow it or turn it off.
 - Scheduled jobs your agent makes from a BlueChatBox chat show in that chat's Scheduled list. Pause, Resume and Delete there are passed to your agent, which applies them with its cron tool (OpenClaw doesn't let community plugins change cron jobs directly, and a chat's cron tool only reaches the jobs made from that chat).
 - Clearing or deleting a side chat starts its session fresh; deleting one also pauses its jobs.
-- Your agent works on different chats at the same time: a long task in one chat doesn't hold up replies in another. Within one chat, messages are answered in order.
+- Your agent works on different chats at the same time: a long task in one chat doesn't hold up replies in another. In your own chats you can write while the agent is working: your message joins the task it's on ("make it Tuesday instead"), and "stop" stops it. In groups, messages are answered one at a time, in order.
 
 ## Groups
 Add your agent to a group chat in BlueChatBox the same way you add people. In a group:

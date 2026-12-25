@@ -12,9 +12,18 @@ import { lastInbound } from "./tools.js";
 import { bluechatboxActions } from "./actions.js";
 import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
+import * as ap from "./approvals.js";
+import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.15";
+const PLUGIN_VERSION = "0.9.16";
+const isStop = (t) => {
+  try {
+    return commandSdk.isAbortRequestText?.(t) === true;
+  } catch {
+    return false;
+  }
+};
 function section(cfg) {
   return cfg?.channels?.[ID] ?? {};
 }
@@ -176,6 +185,14 @@ function presentationText(out) {
     return text;
   }
 }
+const modelAsked = /* @__PURE__ */ new Map();
+function noteModelCall(ctx) {
+  const k = ctx?.sessionKey;
+  if (k) {
+    if (modelAsked.size > 500) modelAsked.clear();
+    modelAsked.set(String(k), Date.now());
+  }
+}
 async function dispatchDm(e) {
   const I = inboundSdk, R = routingSdk, O = outboundSdk, P = payloadSdk;
   const ok = typeof I.dispatchChannelInboundTurn === "function" && typeof I.createChannelInboundEnvelopeBuilderAsync === "function" && typeof R.resolveAgentRoute === "function" && typeof O.createChannelMessageReplyPipeline === "function";
@@ -207,7 +224,8 @@ async function dispatchDm(e) {
   }));
   const { onModelSelected, ...pipeline } = O.createChannelMessageReplyPipeline({ cfg: e.cfg, agentId: route.agentId, channel: e.channel, accountId: route.accountId ?? e.accountId });
   const norm = typeof P.normalizeOutboundReplyPayload === "function" ? P.normalizeOutboundReplyPayload : (x) => x;
-  await I.dispatchChannelInboundTurn({
+  let adoptedAt = 0;
+  const turn = I.dispatchChannelInboundTurn({
     cfg: e.cfg,
     channel: e.channel,
     accountId: route.accountId ?? e.accountId,
@@ -224,10 +242,28 @@ async function dispatchDm(e) {
       onAssistantMessageStart: e.onAssistantMessageStart,
       onAgentRunTerminalOutcome: e.onAgentRunTerminalOutcome,
       onToolStart: e.onToolStart,
+      // With this, OpenClaw lets a message join a task that's already running in the chat instead of waiting for it.
+      ...e.adoption ? {
+        turnAdoptionLifecycle: { ...e.adoption, onAdopted: () => {
+          adoptedAt = Date.now();
+          return e.adoption.onAdopted();
+        } },
+        // The reply to a message OpenClaw kept for later: it comes this way, not through the delivery above.
+        onQueuedFollowupReplyBatch: async (b) => {
+          const c = b?.completion ?? {};
+          dbg("kept message: reply", c, (b?.payloads ?? []).length, { asked: (modelAsked.get(route.sessionKey) ?? 0) - adoptedAt });
+          for (const x of b?.payloads ?? []) await e.deliver(norm(x));
+          if (c.kind === "failed" && !b.payloads?.length) await e.deliver({ text: c.notice || "Sorry, something went wrong with that message. Please send it again." });
+          const asked = modelAsked.get(route.sessionKey);
+          if (c.kind === "completed" && !b.payloads?.length && adoptedAt && asked && asked < adoptedAt) e.onUnasked?.();
+        }
+      } : {},
       // Tool starts drive the activity beside the typing dots, even with tool progress messages hidden.
       allowToolLifecycleWhenProgressHidden: true
     }
   });
+  e.onHandedOver?.();
+  await turn;
 }
 import * as fsDbg from "node:fs";
 import * as osDbg from "node:os";
@@ -380,6 +416,7 @@ const bluechatboxPlugin = {
   ...basePlugin,
   // blockStreaming: with streaming on, a reply arrives in blocks; the plugin grows one message from them.
   capabilities: { ...basePlugin.capabilities, blockStreaming: true },
+  ...ap.approvalCapability ? { approvalCapability: ap.approvalCapability } : {},
   // The shared `message` tool's actions on this chat: read, search, edit, delete, pin, polls.
   actions: bluechatboxActions,
   // Tells the agent it can send buttons here.
@@ -430,6 +467,7 @@ const bluechatboxPlugin = {
       let backoff = 1e3;
       let tasksOn = false;
       const running = /* @__PURE__ */ new Map();
+      const working = /* @__PURE__ */ new Set();
       const cardText = (t, status) => {
         if (status === "running") return `\u23F3 Working on: ${t.title}`;
         const mins = Math.max(1, Math.round((Date.now() - t.started) / 6e4));
@@ -470,6 +508,7 @@ const bluechatboxPlugin = {
         await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: true, groups: true, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal);
       } catch {
       }
+      ap.start(ctx, client, async (c, chat, text, buttons) => messageIdOf(await sendOne(c, chat, text, void 0, void 0, buttons)), (t) => ctx.log?.warn?.(t));
       let e2eRef;
       let resyncBusy = false;
       const resynced = /* @__PURE__ */ new Set();
@@ -847,10 +886,33 @@ const bluechatboxPlugin = {
       } catch {
       }
       const lanes = /* @__PURE__ */ new Map();
+      const urgent = (m) => {
+        if (!creds.ownerUserId || String(m?.sender?.user_id ?? m?.user_id ?? m?.sender_id ?? "") !== creds.ownerUserId) return false;
+        const t = String(m?.content ?? m?.text ?? "").trim();
+        return /^\/approve(\s|$)/i.test(t) || /^\/(stop|abort)$/i.test(t) || !!isStop(t);
+      };
       const handled = { ...after };
+      const open = /* @__PURE__ */ new Map(), done = /* @__PURE__ */ new Map();
+      for (const [chat, list] of Object.entries(creds.doneAhead ?? {})) done.set(chat, new Set(list));
       const commit = (m) => {
-        if (m?.chat_id && typeof m.seq === "number") handled[m.chat_id] = Math.max(handled[m.chat_id] ?? 0, m.seq);
+        if (m?.chat_id && typeof m.seq === "number") {
+          const chat = String(m.chat_id), o = open.get(chat) ?? /* @__PURE__ */ new Set(), d = done.get(chat) ?? /* @__PURE__ */ new Set();
+          o.delete(m.seq);
+          d.add(m.seq);
+          const first = o.size ? Math.min(...o) : Infinity;
+          let place = handled[chat] ?? 0;
+          for (const seq of [...d]) if (seq < first) {
+            place = Math.max(place, seq);
+            d.delete(seq);
+          }
+          handled[chat] = place;
+          if (o.size) open.set(chat, o);
+          else open.delete(chat);
+          if (d.size) done.set(chat, d);
+          else done.delete(chat);
+        }
         creds.cursors = { ...handled };
+        creds.doneAhead = Object.fromEntries([...done].map(([c, d]) => [c, [...d]]));
         try {
           saveCreds(creds);
         } catch {
@@ -863,21 +925,35 @@ const bluechatboxPlugin = {
       }
       const enqueue = (m) => {
         const lane = String(m?.chat_id ?? "");
-        const next = (lanes.get(lane) ?? Promise.resolve()).then(async () => {
-          if (signal.aborted) return;
-          try {
-            await handle(m);
-          } catch (e) {
+        if (creds.ownerUserId && String(m?.sender?.user_id ?? m?.user_id ?? m?.sender_id ?? "") === creds.ownerUserId && sc.isOwnerChat(lane)) {
+          const a = ap.answer(lane, String(m.content ?? m.text ?? ""));
+          if (a) m.content = a;
+        }
+        if (typeof m?.seq === "number" && !m.decision) {
+          if (done.get(lane)?.has(m.seq)) return;
+          (open.get(lane) ?? open.set(lane, /* @__PURE__ */ new Set()).get(lane)).add(m.seq);
+        }
+        const run = () => new Promise((next2) => {
+          if (signal.aborted) return next2();
+          handle(m, next2).catch((e) => {
             if (!signal.aborted) ctx.log?.warn?.(`bluechatbox: couldn't answer a message in ${lane || "a chat"}: ${e?.message ?? e}`);
-          }
+          }).finally(next2);
         });
+        if (urgent(m)) {
+          if (!/^\/approve/i.test(String(m.content ?? m.text ?? "").trim())) stoppedAt.set(String(m.chat_id), Date.now());
+          void run();
+          return;
+        }
+        const next = (lanes.get(lane) ?? Promise.resolve()).then(run);
         lanes.set(lane, next);
         void next.then(() => {
           if (lanes.get(lane) === next) lanes.delete(lane);
         });
       };
+      const stoppedAt = /* @__PURE__ */ new Map();
       const plainSkips = /* @__PURE__ */ new Map();
-      const handle = async (m) => {
+      const taskIdOf = /* @__PURE__ */ new Map();
+      const handle = async (m, handedOver) => {
         const id = String(m.id ?? m.message_id ?? `${m.chat_id}:${m.seq}`);
         try {
           if (seen.has(id)) return;
@@ -907,6 +983,7 @@ const bluechatboxPlugin = {
             return;
           }
           const fromOwner = !!creds.ownerUserId && sid === creds.ownerUserId;
+          if (!group && !urgent(m) && ap.isWaiting(chatId)) void ap.repost(chatId);
           const senderName = String(m.sender?.name ?? (fromOwner ? creds.ownerName : "") ?? "someone") || "someone";
           const senderUser = String(m.sender?.username ?? "").replace(/^@/, "");
           const senderWho = senderUser ? `${senderName} (@${senderUser})` : senderName;
@@ -941,6 +1018,7 @@ ${card}` : card;
             chat: chatId,
             started: Date.now(),
             title: sc.titleFrom(text) ?? "Your request",
+            began: false,
             card: void 0,
             step: "",
             sent: "",
@@ -950,6 +1028,10 @@ ${card}` : card;
             abort: new AbortController(),
             lastOut: 0
           };
+          const others = () => [...working].some((t) => t !== task && t.chat === chatId && !t.done);
+          const joined = others();
+          working.add(task);
+          taskIdOf.set(id, task.id);
           const inputs = [];
           const problems = [];
           for (const a of items) {
@@ -1115,7 +1197,7 @@ ${card}` : card;
               while (!task.done && Date.now() < end) await new Promise((r) => setTimeout(r, 500));
             };
             await until(2e4);
-            while (!task.done && (live.id || Date.now() - task.lastOut < 8e3)) await until(2e3);
+            while (!task.done && (live.id || Date.now() - task.lastOut < 8e3 || joined && !task.began)) await until(2e3);
             if (task.done || signal.aborted) return;
             task.title = await sc.taskTitle(text) ?? task.title;
             if (task.done) return;
@@ -1143,10 +1225,55 @@ ${card}` : card;
 ${m.your_person_instructions}]
 ` : "";
           const groupBody = group ? `${instructions}${m.decision ? "" : `[${senderWho}${fromOwner ? ", your owner," : ""} in the group]: `}` : "";
+          const received = Date.now();
+          let queued = false, gaveUp = false, unasked = false, settle = () => {
+          };
+          const settled = new Promise((r) => {
+            settle = r;
+          });
+          signal.addEventListener("abort", settle, { once: true });
+          const adoption = group ? void 0 : {
+            admission: "exclusive",
+            // OpenClaw has saved it and carries on with it after a restart by itself, so it isn't handed over again.
+            onAdopted: () => {
+              dbg("adopted", id);
+              delete inflights[id];
+              commit(m);
+            },
+            onDeferred: () => {
+              queued = true;
+              dbg("queued", id);
+              return true;
+            },
+            onAbandoned: () => {
+              gaveUp = true;
+              dbg("given up", id);
+              settle();
+            },
+            onDropped: () => {
+              gaveUp = true;
+              dbg("dropped", id);
+              settle();
+            },
+            onSettled: () => {
+              dbg("settled", id);
+              settle();
+            }
+          };
           try {
-            await dispatchDm({
+            const turn = {
+              adoption,
+              onUnasked: () => {
+                unasked = true;
+              },
+              // A tap on an approval is used once: requests don't outlive a restart, so it's never handed over again.
+              onHandedOver: group ? void 0 : () => {
+                if (/^\/approve\s/i.test(text.trim())) commit(m);
+                handedOver();
+              },
               onPartialReply,
               onToolStart: (t) => {
+                task.began = true;
                 if (!t?.phase || t.phase === "start") {
                   const st = toolStatus(t?.name);
                   dbg("tool", t?.name, st);
@@ -1156,6 +1283,7 @@ ${m.your_person_instructions}]
               },
               abortSignal: task.abort.signal,
               onAssistantMessageStart: async () => {
+                task.began = true;
                 dbg("assistant start", { live: !!live.id });
                 if (live.id) await liveFinish();
               },
@@ -1188,6 +1316,7 @@ ${m.your_person_instructions}]
               inboundAccessAuthorized: true,
               assertAuthority: () => signal.throwIfAborted(),
               deliver: async (out) => {
+                if (/^\/approve\s/i.test(text.trim()) && /^✅ Approval \S+ submitted for /.test(String(out?.text ?? ""))) return;
                 if (task.stopped) {
                   dbg("muted after stop");
                   return;
@@ -1270,29 +1399,47 @@ ${refused}` : refused);
                     if (failed.length) await sendText(`${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`);
                   })();
                 } finally {
-                  await typing.done();
+                  if (!others()) await typing.done();
                 }
               },
               onRecordError: (e) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
               onDispatchError: (e) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`)
-            });
+            };
+            await dispatchDm(turn);
+            if (queued) await settled;
+            if (unasked && !signal.aborted && !task.stopped) {
+              dbg("handing over again", id);
+              await dispatchDm({ ...turn, adoption: void 0, onHandedOver: void 0, messageId: `${id}:again` });
+            }
+            if (gaveUp && !signal.aborted && !task.stopped && !((stoppedAt.get(chatId) ?? 0) > received)) {
+              try {
+                await client.call("send_message", { chat_id: chatId, content: "Sorry, I didn't get to that message. Please send it again.", reply_to: id });
+              } catch {
+              }
+            }
           } catch (e) {
             task.failed = true;
             throw e;
           } finally {
+            signal.removeEventListener("abort", settle);
             if (group) gr.endRun(groupSession);
             clearInterval(typingTimer);
             if (!task.stopped) {
               await liveFinish();
               await finishStream();
             }
-            await typing.done();
+            if (!others()) await typing.done();
             task.done = true;
             await cardRunner;
             running.delete(task.id);
             if (task.card && !task.stopped) await editCard(task, task.failed ? "failed" : "done");
           }
         } finally {
+          for (const t of working) if (t.id === taskIdOf.get(id)) {
+            t.done = true;
+            working.delete(t);
+          }
+          taskIdOf.delete(id);
           if (signal.aborted) {
             if (inflights[id]) {
               inflights[id] = Math.max(0, inflights[id] - 1);
@@ -1370,6 +1517,7 @@ export {
   bcbBullets,
   bluechatboxPlugin,
   dbg,
+  noteModelCall,
   presentationButtons,
   splitText,
   stripMediaLines,

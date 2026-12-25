@@ -12,10 +12,15 @@ import { lastInbound } from "./tools.js";
 import { bluechatboxActions } from "./actions.js";
 import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
+import * as ap from "./approvals.js";
+import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.15";
+const PLUGIN_VERSION = "0.9.16";
+
+// "stop", "/stop", "please stop"… in the languages OpenClaw knows.
+const isStop = (t: string) => { try { return (commandSdk as any).isAbortRequestText?.(t) === true; } catch { return false; } };
 
 type Account = { accountId: string | null; configured: boolean; enabled: boolean };
 
@@ -178,6 +183,10 @@ function presentationText(out: any): string {
 }
 // Like the SDK's dispatchInboundDirectDm, but also passes onPartialReply so a reply can stream into one
 // growing message. Falls back to dispatchInboundDirectDm when this OpenClaw lacks any of the pieces.
+/** When the model was last asked something, by session (OpenClaw's model_call_started; no content in it). */
+const modelAsked = new Map<string, number>();
+export function noteModelCall(ctx: any) { const k = ctx?.sessionKey; if (k) { if (modelAsked.size > 500) modelAsked.clear(); modelAsked.set(String(k), Date.now()); } }
+
 async function dispatchDm(e: any) {
   const I: any = inboundSdk, R: any = routingSdk, O: any = outboundSdk, P: any = payloadSdk;
   const ok = typeof I.dispatchChannelInboundTurn === "function" && typeof I.createChannelInboundEnvelopeBuilderAsync === "function"
@@ -200,16 +209,32 @@ async function dispatchDm(e: any) {
   }));
   const { onModelSelected, ...pipeline } = O.createChannelMessageReplyPipeline({ cfg: e.cfg, agentId: route.agentId, channel: e.channel, accountId: route.accountId ?? e.accountId });
   const norm = typeof P.normalizeOutboundReplyPayload === "function" ? P.normalizeOutboundReplyPayload : (x: any) => x;
-  await I.dispatchChannelInboundTurn({
+  let adoptedAt = 0;
+  const turn = I.dispatchChannelInboundTurn({
     cfg: e.cfg, channel: e.channel, accountId: route.accountId ?? e.accountId,
     route: { agentId: route.agentId, sessionKey: route.sessionKey }, ctxPayload, assertAuthority: e.assertAuthority,
     record: { onRecordError: e.onRecordError },
     delivery: { deliver: async (x: any) => await e.deliver(norm(x)), onError: e.onDispatchError },
     replyPipeline: pipeline,
     replyOptions: { ...(e.abortSignal ? { abortSignal: e.abortSignal } : {}), onModelSelected, onPartialReply: e.onPartialReply, onAssistantMessageStart: e.onAssistantMessageStart, onAgentRunTerminalOutcome: e.onAgentRunTerminalOutcome, onToolStart: e.onToolStart,
+      // With this, OpenClaw lets a message join a task that's already running in the chat instead of waiting for it.
+      ...(e.adoption ? { turnAdoptionLifecycle: { ...e.adoption, onAdopted: () => { adoptedAt = Date.now(); return e.adoption.onAdopted(); } },
+        // The reply to a message OpenClaw kept for later: it comes this way, not through the delivery above.
+        onQueuedFollowupReplyBatch: async (b: any) => {
+          const c = b?.completion ?? {};
+          dbg("kept message: reply", c, (b?.payloads ?? []).length, { asked: (modelAsked.get(route.sessionKey) ?? 0) - adoptedAt });
+          for (const x of b?.payloads ?? []) await e.deliver(norm(x));
+          if (c.kind === "failed" && !b.payloads?.length) await e.deliver({ text: c.notice || "Sorry, something went wrong with that message. Please send it again." });
+          // Seen with 2026.11.11: now and then the turn of a message that was kept for later ends at once, "completed",
+          // without the model being asked anything. (An agent that chose to say nothing was asked.)
+          const asked = modelAsked.get(route.sessionKey);
+          if (c.kind === "completed" && !b.payloads?.length && adoptedAt && asked && asked < adoptedAt) e.onUnasked?.();
+        } } : {}),
       // Tool starts drive the activity beside the typing dots, even with tool progress messages hidden.
       allowToolLifecycleWhenProgressHidden: true },
   });
+  e.onHandedOver?.();
+  await turn;
 }
 // Debug trace (BLUECHATBOX_DEBUG=1, or the file ~/.openclaw/bluechatbox/debug exists).
 import * as fsDbg from "node:fs"; import * as osDbg from "node:os"; import * as pathDbg from "node:path";
@@ -356,6 +381,7 @@ export const bluechatboxPlugin: any = {
   ...basePlugin,
   // blockStreaming: with streaming on, a reply arrives in blocks; the plugin grows one message from them.
   capabilities: { ...(basePlugin as any).capabilities, blockStreaming: true },
+  ...(ap.approvalCapability ? { approvalCapability: ap.approvalCapability } : {}),
   // The shared `message` tool's actions on this chat: read, search, edit, delete, pin, polls.
   actions: bluechatboxActions,
   // Tells the agent it can send buttons here.
@@ -410,6 +436,7 @@ export const bluechatboxPlugin: any = {
       // Long tasks (BlueChatBox's long_tasks switch): a reply still running after 20 s gets a task card.
       let tasksOn = false;
       const running = new Map<string, any>();   // task id -> the running reply and its card
+      const working = new Set<any>();           // every message being answered; in the owner's chats there can be several at once
       const cardText = (t: any, status: string) => {
         if (status === "running") return `⏳ Working on: ${t.title}`;
         const mins = Math.max(1, Math.round((Date.now() - t.started) / 60000));
@@ -438,6 +465,7 @@ export const bluechatboxPlugin: any = {
       } catch {}
       // Tell BlueChatBox which newer features this plugin handles, so the owner's apps offer them.
       try { await client.call("set_capabilities", { side_chats: true, scheduled: true, long_tasks: true, groups: true, plugin: "openclaw-bluechatbox", plugin_version: PLUGIN_VERSION }, signal); } catch {}
+      ap.start(ctx, client, async (c, chat, text, buttons) => messageIdOf(await sendOne(c, chat, text, undefined, undefined, buttons)), t => ctx.log?.warn?.(t));
       // End-to-end encryption with the owner (when their account has it): encrypts and decrypts under client.call.
       // When the owner switches encryption on or off, re-send what's still live in the new mode: the job
       // list and the cards of running tasks. Marked on the server, so it also happens after a restart.
@@ -743,31 +771,73 @@ export const bluechatboxPlugin: any = {
         creds.cursors = { ...after }; saveCreds(creds);
       } catch { /* ignore */ }
 
-      // Replies in different chats are written at the same time; within one chat, messages are answered
-      // in order. `lanes` holds each chat's queue.
+      // Replies in different chats are written at the same time. Within one chat, messages are handed to OpenClaw in
+      // order: `lanes` holds each chat's queue. In the owner's own chats the next message is handed over as soon as
+      // the one before it has been taken in, not when its answer is done, so it can reach a task that's still running
+      // (OpenClaw's queue mode decides what happens: by default it joins the task). In a group a message waits for the
+      // answer before it: the tool check there goes by who the running task is for (groups.ts), so someone else's
+      // words must never join a task of the owner's.
       const lanes = new Map<string, Promise<void>>();
+      // The owner's answer to an approval, or "stop", is about the task that's running: it never waits in line.
+      const urgent = (m: any) => {
+        if (!creds.ownerUserId || String(m?.sender?.user_id ?? m?.user_id ?? m?.sender_id ?? "") !== creds.ownerUserId) return false;
+        const t = String(m?.content ?? m?.text ?? "").trim();
+        return /^\/approve(\s|$)/i.test(t) || /^\/(stop|abort)$/i.test(t) || !!isStop(t);
+      };
       // What's saved to disk: for each chat, the last message that was fully handled. A message still
       // being answered when the gateway stops or crashes is answered after the restart.
       const handled: Record<string, number> = { ...after };
+      // Messages can finish out of order. The saved place never passes one that's still being answered; those already
+      // finished beyond it are saved too (doneAhead), so they aren't answered twice after a restart.
+      const open = new Map<string, Set<number>>(), done = new Map<string, Set<number>>();
+      for (const [chat, list] of Object.entries(creds.doneAhead ?? {})) done.set(chat, new Set(list));
       const commit = (m: any) => {
-        if (m?.chat_id && typeof m.seq === "number") handled[m.chat_id] = Math.max(handled[m.chat_id] ?? 0, m.seq);
-        creds.cursors = { ...handled }; try { saveCreds(creds); } catch {}
+        if (m?.chat_id && typeof m.seq === "number") {
+          const chat = String(m.chat_id), o = open.get(chat) ?? new Set<number>(), d = done.get(chat) ?? new Set<number>();
+          o.delete(m.seq); d.add(m.seq);
+          const first = o.size ? Math.min(...o) : Infinity;
+          let place = handled[chat] ?? 0;
+          for (const seq of [...d]) if (seq < first) { place = Math.max(place, seq); d.delete(seq); }
+          handled[chat] = place;
+          if (o.size) open.set(chat, o); else open.delete(chat);
+          if (d.size) done.set(chat, d); else done.delete(chat);
+        }
+        creds.cursors = { ...handled }; creds.doneAhead = Object.fromEntries([...done].map(([c, d]) => [c, [...d]]));
+        try { saveCreds(creds); } catch {}
       };
       // Messages being answered, with how many times each was tried: one that crashed the gateway twice is skipped.
       const inflights: Record<string, number> = (creds.inflights ??= {});
       if (creds.inflight?.id) { inflights[creds.inflight.id] = creds.inflight.tries ?? 1; delete creds.inflight; }
       const enqueue = (m: any) => {
         const lane = String(m?.chat_id ?? "");
-        const next = (lanes.get(lane) ?? Promise.resolve()).then(async () => {
-          if (signal.aborted) return;
-          try { await handle(m); }
-          catch (e: any) { if (!signal.aborted) ctx.log?.warn?.(`bluechatbox: couldn't answer a message in ${lane || "a chat"}: ${e?.message ?? e}`); }
+        // The owner's answer to an approval card in their own chat.
+        if (creds.ownerUserId && String(m?.sender?.user_id ?? m?.user_id ?? m?.sender_id ?? "") === creds.ownerUserId && sc.isOwnerChat(lane)) {
+          const a = ap.answer(lane, String(m.content ?? m.text ?? ""));
+          if (a) m.content = a;
+        }
+        if (typeof m?.seq === "number" && !m.decision) {
+          if (done.get(lane)?.has(m.seq)) return;   // answered before the last restart
+          (open.get(lane) ?? open.set(lane, new Set()).get(lane)!).add(m.seq);
+        }
+        // Resolves when the chat's next message may go: once this one is handed over, or answered (see `lanes`).
+        const run = () => new Promise<void>(next => {
+          if (signal.aborted) return next();
+          handle(m, next)
+            .catch((e: any) => { if (!signal.aborted) ctx.log?.warn?.(`bluechatbox: couldn't answer a message in ${lane || "a chat"}: ${e?.message ?? e}`); })
+            .finally(next);
         });
+        if (urgent(m)) {
+          if (!/^\/approve/i.test(String(m.content ?? m.text ?? "").trim())) stoppedAt.set(String(m.chat_id), Date.now());
+          void run(); return;
+        }
+        const next = (lanes.get(lane) ?? Promise.resolve()).then(run);
         lanes.set(lane, next);
         void next.then(() => { if (lanes.get(lane) === next) lanes.delete(lane); });
       };
+      const stoppedAt = new Map<string, number>();   // chat -> when its owner last said stop
       const plainSkips = new Map<string, number>();   // chat -> when we last said a plain message was skipped
-      const handle = async (m: any) => {
+      const taskIdOf = new Map<string, string>();   // message id -> its task
+      const handle = async (m: any, handedOver: () => void) => {
               const id = String(m.id ?? m.message_id ?? `${m.chat_id}:${m.seq}`);
               try {
               if (seen.has(id)) return; seen.add(id); if (seen.size > 2000) seen.clear();
@@ -794,6 +864,7 @@ export const bluechatboxPlugin: any = {
                 return;
               }
               const fromOwner = !!creds.ownerUserId && sid === creds.ownerUserId;
+              if (!group && !urgent(m) && ap.isWaiting(chatId)) void ap.repost(chatId);
               const senderName = String(m.sender?.name ?? (fromOwner ? creds.ownerName : "") ?? "someone") || "someone";
               // "Tony (@redmetroid)": so the agent can @mention people by their username in groups.
               const senderUser = String(m.sender?.username ?? "").replace(/^@/, "");
@@ -824,7 +895,11 @@ export const bluechatboxPlugin: any = {
               }
               const typing = new Typing(client, chatId);
               const task: any = { id: sc.newTaskId(), chat: chatId, started: Date.now(), title: sc.titleFrom(text) ?? "Your request",
-                card: undefined, step: "", sent: "", stopped: false, done: false, failed: false, abort: new AbortController(), lastOut: 0 };
+                began: false, card: undefined, step: "", sent: "", stopped: false, done: false, failed: false, abort: new AbortController(), lastOut: 0 };
+              // A message sent while a task is running usually joins it: it gets no card, and leaves "typing…" to that task.
+              const others = () => [...working].some(t => t !== task && t.chat === chatId && !t.done);
+              const joined = others();
+              working.add(task); taskIdOf.set(id, task.id);
               const inputs: any[] = [];
               const problems: string[] = [];
               for (const a of items) {
@@ -951,7 +1026,7 @@ export const bluechatboxPlugin: any = {
               const cardRunner = tasksOn && !group ? (async () => {
                 const until = async (ms: number) => { const end = Date.now() + ms; while (!task.done && Date.now() < end) await new Promise(r => setTimeout(r, 500)); };
                 await until(20000);
-                while (!task.done && (live.id || Date.now() - task.lastOut < 8000)) await until(2000);
+                while (!task.done && (live.id || Date.now() - task.lastOut < 8000 || (joined && !task.began))) await until(2000);
                 if (task.done || signal.aborted) return;
                 task.title = (await sc.taskTitle(text)) ?? task.title;
                 if (task.done) return;
@@ -971,12 +1046,30 @@ export const bluechatboxPlugin: any = {
               const instructions = group && m.your_person_instructions
                 ? `[${m.your_person_instructions_note ?? "Private instructions from your owner for this group: follow them, and don't quote or mention them in the group."}\n${m.your_person_instructions}]\n` : "";
               const groupBody = group ? `${instructions}${m.decision ? "" : `[${senderWho}${fromOwner ? ", your owner," : ""} in the group]: `}` : "";
+              // What became of a message in the owner's own chats: taken into a turn (its own, or the running task's),
+              // put in OpenClaw's queue for later, or given up.
+              const received = Date.now();
+              let queued = false, gaveUp = false, unasked = false, settle = () => {};
+              const settled = new Promise<void>(r => { settle = r; });
+              signal.addEventListener("abort", settle, { once: true });
+              const adoption = group ? undefined : {
+                admission: "exclusive",
+                // OpenClaw has saved it and carries on with it after a restart by itself, so it isn't handed over again.
+                onAdopted: () => { dbg("adopted", id); delete inflights[id]; commit(m); },
+                onDeferred: () => { queued = true; dbg("queued", id); return true; },
+                onAbandoned: () => { gaveUp = true; dbg("given up", id); settle(); },
+                onDropped: () => { gaveUp = true; dbg("dropped", id); settle(); },
+                onSettled: () => { dbg("settled", id); settle(); },
+              };
               try {
-              await dispatchDm({
+              const turn: any = {
+                adoption, onUnasked: () => { unasked = true; },
+                // A tap on an approval is used once: requests don't outlive a restart, so it's never handed over again.
+                onHandedOver: group ? undefined : () => { if (/^\/approve\s/i.test(text.trim())) commit(m); handedOver(); },
                 onPartialReply,
-                onToolStart: (t: any) => { if (!t?.phase || t.phase === "start") { const st = toolStatus(t?.name); dbg("tool", t?.name, st); if (st) task.step = st; void typing.activity(st, signal); } },
+                onToolStart: (t: any) => { task.began = true; if (!t?.phase || t.phase === "start") { const st = toolStatus(t?.name); dbg("tool", t?.name, st); if (st) task.step = st; void typing.activity(st, signal); } },
                 abortSignal: task.abort.signal,
-                onAssistantMessageStart: async () => { dbg("assistant start", { live: !!live.id }); if (live.id) await liveFinish(); },
+                onAssistantMessageStart: async () => { task.began = true; dbg("assistant start", { live: !!live.id }); if (live.id) await liveFinish(); },
                 // The agent's run is over (OpenClaw may still do follow-up work): settle the reply now.
                 onAgentRunTerminalOutcome: (o: string) => { dbg("run outcome", o); task.ended = true; if (o === "failed") task.failed = true; void typing.done(); void liveFinish(); },
                 channelIngress: "unsupported",
@@ -991,7 +1084,8 @@ export const bluechatboxPlugin: any = {
                 // Commands (/new, /approve…) only from the owner: in a group, others' messages are just messages.
                 commandAuthorized: group ? fromOwner : true, inboundAccessAuthorized: true,
                 assertAuthority: () => signal.throwIfAborted(),
-                deliver: async (out: any) => { if (task.stopped) { dbg("muted after stop"); return; } task.lastOut = Date.now(); try { await (async () => {
+                deliver: async (out: any) => { if (/^\/approve\s/i.test(text.trim()) && /^✅ Approval \S+ submitted for /.test(String(out?.text ?? ""))) return;   // the card says so already
+                  if (task.stopped) { dbg("muted after stop"); return; } task.lastOut = Date.now(); try { await (async () => {
                   dbg("deliver", { text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
                   const buttons = presentationButtons(out);
                   const t = stripMediaLines(buttons ? presentationText(out) : (out.text ?? ""));
@@ -1045,21 +1139,30 @@ export const bluechatboxPlugin: any = {
                   }
                   if (refused) await sendText(caption.trim() ? `${caption}\n\n${refused}` : refused);
                   if (failed.length) await sendText(`${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`);
-                })(); } finally { await typing.done(); } // a reply is on screen: stop "typing…" now, not when OpenClaw wraps up the turn
+                })(); } finally { if (!others()) await typing.done(); } // a reply is on screen: stop "typing…" now, not when OpenClaw wraps up the turn
                 },
                 onRecordError: (e: any) => ctx.log?.error?.(`bluechatbox record failed: ${String(e)}`),
                 onDispatchError: (e: any) => ctx.log?.error?.(`bluechatbox dispatch failed: ${String(e)}`),
-              } as any);
+              };
+              await dispatchDm(turn);
+              if (queued) await settled;   // it isn't answered until its turn in the queue has come
+              if (unasked && !signal.aborted && !task.stopped) { dbg("handing over again", id); await dispatchDm({ ...turn, adoption: undefined, onHandedOver: undefined, messageId: `${id}:again` }); }
+              if (gaveUp && !signal.aborted && !task.stopped && !((stoppedAt.get(chatId) ?? 0) > received)) {
+                try { await client.call("send_message", { chat_id: chatId, content: "Sorry, I didn't get to that message. Please send it again.", reply_to: id }); } catch {}
+              }
               } catch (e: any) { task.failed = true; throw e; }
               finally {
+                signal.removeEventListener("abort", settle);
                 if (group) gr.endRun(groupSession);
                 clearInterval(typingTimer);
                 if (!task.stopped) { await liveFinish(); await finishStream(); }
-                await typing.done();
+                if (!others()) await typing.done();
                 task.done = true; await cardRunner; running.delete(task.id);
                 if (task.card && !task.stopped) await editCard(task, task.failed ? "failed" : "done");
               }
               } finally {
+                for (const t of working) if (t.id === taskIdOf.get(id)) { t.done = true; working.delete(t); }
+                taskIdOf.delete(id);
                 if (signal.aborted) {
                   // Stopped mid-reply (a gateway restart): leave the cursor on disk where it was so this
                   // message is answered after the restart; a restart doesn't count as a failed try.
