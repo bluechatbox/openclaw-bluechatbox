@@ -605,9 +605,11 @@ check(fs.statSync(path.join(dir, "bluechatbox/e2e/mls.bin")).mode % 0o1000 === 0
 // 6. Owner adds a second device (new epoch); agent catches up.
 const web2 = new Device(enc.encode(`${OWNER}/web2`));
 devs(OWNER).set("web2", [b64(web2.keyPackage())]);
+let addedSeen = 0; await client.call("send_message", { chat_id: MAIN, content: "before the new device" }); e.onDevicesAdded = () => { addedSeen++; };
 after = ownerSend(MAIN, "after a new device");
 r = await client.call("wait_for_messages", { after: after - 1 });
 check(r.messages[0].content === "after a new device", "decrypts after a commit it missed");
+check(addedSeen === 1, "...and the new device is noticed, so what it can't open is sent again");
 
 // 7. Lost state: new device, old one forgotten, owner re-adds.
 hooks.call = undefined;

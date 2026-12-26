@@ -466,7 +466,7 @@ class E2e {
     }
     const size = d.members(g).length, before = this.groupSize.get(main);
     this.groupSize.set(main, size);
-    if (on && before !== void 0 && size > before) {
+    if ((on || st?.on) && before !== void 0 && size > before) {
       try {
         this.onDevicesAdded?.();
       } catch {

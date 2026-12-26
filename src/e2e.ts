@@ -428,7 +428,8 @@ export class E2e {
     // New devices can't read titles encrypted before they joined: let the channel send them again.
     const size = d.members(g).length, before = this.groupSize.get(main);
     this.groupSize.set(main, size);
-    if (on && before !== undefined && size > before) { try { this.onDevicesAdded?.(); } catch {} }
+    // (`on` only says whether we may join: a new device is often seen first while reading what the owner sent.)
+    if ((on || st?.on) && before !== undefined && size > before) { try { this.onDevicesAdded?.(); } catch {} }
     this.synced.set(main, last);
     return true;
   }

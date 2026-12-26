@@ -19,7 +19,7 @@ import { asVoiceNote, ttsVoice } from "./voice.js";
 import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.19";
+const PLUGIN_VERSION = "0.9.20";
 const isStop = (t) => {
   try {
     return commandSdk.isAbortRequestText?.(t) === true;
@@ -637,6 +637,7 @@ const bluechatboxPlugin = {
         };
         e2e.onDevicesAdded = () => {
           sc.side.jobsForce = true;
+          cmds.force = true;
           void resendTitles();
         };
         e2e.onReady = () => {
