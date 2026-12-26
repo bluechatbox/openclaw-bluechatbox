@@ -35,6 +35,8 @@ Replies stream into one message that grows as your agent writes. When your agent
 
 When your agent needs you to decide something in the middle of a task, it asks in your chat and waits: tap a choice, or type your own answer, and it carries on with that.
 
+Send `/model` or `/models` to change your agent's model with a few taps: pick a provider, then a model. The change is for that chat; `/model default -s` goes back.
+
 When OpenClaw needs your OK for something (running a command, say), a card appears in your chat with the whole command and the buttons Allow once and Don't allow (and Always allow, when OpenClaw offers it). Tap one and the agent carries on right away; the card then says what you chose. If a group asked for it, the card still comes to your own chat with the agent, never to the group.
 
 If you didn't have an owner set in OpenClaw before, `connect` lists your BlueChatBox chat as the owner (`commands.ownerAllowFrom`), so owner-only commands such as `/login` work from the app.

@@ -52,7 +52,7 @@ let script = () => ({ text: "ok" });
 export const setScript = f => { script = f; };
 const model = http.createServer(async (req, res) => {
   if (req.method === "GET") return json(res, { data: [{ id: "m1", object: "model" }] });
-  const b = await body(req); const ms = b.messages ?? []; calls.push({ at: at(), messages: ms, tools: (b.tools ?? []).map(t => t.function?.name) });
+  const b = await body(req); const ms = b.messages ?? []; calls.push({ at: at(), model: b.model, messages: ms, tools: (b.tools ?? []).map(t => t.function?.name) });
   const out = await script(ms, b); const id = "c" + calls.length;
   const delta = out.tool ? { role: "assistant", tool_calls: [{ index: 0, id: "call_" + id, type: "function", function: { name: out.tool, arguments: JSON.stringify(out.args) } }] } : { role: "assistant", content: out.text };
   const fin = out.tool ? "tool_calls" : "stop", usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
@@ -71,7 +71,7 @@ export async function start(extra = {}) {
   fs.writeFileSync(path.join(state, "bluechatbox", "credentials.json"), JSON.stringify({ baseUrl: `http://127.0.0.1:${pb}`, refreshToken: "r", accessToken: "a", accessExpiresAt: Date.now() + 3600e3, agentName: "Claw", ownerChatId: MAIN, ownerUserId: OWNER, ownerName: "Alex", cursors: { [MAIN]: 0 } }));
   const cfg = {
     plugins: { load: { paths: [process.env.PLUGIN_DIR ?? root] }, entries: { bluechatbox: { enabled: true }, bonjour: { enabled: false } } }, channels: { bluechatbox: { enabled: true } },
-    models: { providers: { sim: { baseUrl: `http://127.0.0.1:${pm}/v1`, apiKey: "sim", api: "openai-completions", models: [{ id: "m1", name: "m1", contextWindow: 200000, maxTokens: 8000, input: ["text"], reasoning: false, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }] } } },
+    models: { providers: { sim: { baseUrl: `http://127.0.0.1:${pm}/v1`, apiKey: "sim", api: "openai-completions", models: [{ id: "m1", name: "Model One", contextWindow: 200000, maxTokens: 8000, input: ["text"], reasoning: false, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }, ...["Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"].map((n, i) => ({ ...{ id: "m1", name: "Model One", contextWindow: 200000, maxTokens: 8000, input: ["text"], reasoning: false, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }, id: `m${i + 2}`, name: `Model ${n}` }))] } } },
     agents: { defaults: { model: { primary: "sim/m1" }, workspace: path.join(state, "workspace") } },
     tools: { toolSearch: false, exec: { host: "gateway", security: "allowlist", ask: "always" } },
     gateway: { mode: "local", port, bind: "loopback", auth: { mode: "token", token: "sim" } },
@@ -169,6 +169,22 @@ check(log.slice(k).filter(l => /NOTED Tuesday|ECHO Tuesday/.test(l.text)).length
 k = from(); await slow(); t = Date.now(); say("stop");
 check(await until(() => log.slice(k).find(l => /abort|stop/i.test(l.text) && !l.buttons), 5000), `"stop" is heard while a task runs (${((Date.now() - t) / 1000).toFixed(1)} s)`);
 await sleep(7000); check(!said(/RESULT|NOTED/, k), "...and the task doesn't finish");
+
+// The model picker.
+k = from(); say("/models"); let mu = await until(() => log.slice(k).find(l => l.buttons));
+check(mu?.buttons?.some(b => b.label === "Sim" && b.reply === "Sim") && !/\/models? sim/.test(mu.text), "/models: the providers as buttons, in plain words");
+k = from(); say("Sim"); mu = await until(() => log.slice(k).find(l => l.buttons));
+check(mu?.buttons?.length === 6 && /^✓ .*(m1|Model One)/.test(mu.buttons[0].label) && mu.buttons[5].label === "More…", "a tap shows its models: the current one first, and More… when there are more than six");
+k = from(); say("More…"); mu = await until(() => log.slice(k).find(l => l.buttons));
+check(mu?.text === "More choices:" && mu.buttons.length === 4 && !mu.buttons.some(b => b.label === "More…"), "More… shows the rest");
+const pick = mu?.buttons?.[1]; k = from(); say(pick?.reply ?? ""); const ans = await until(() => log.slice(k)[0]);
+const m9 = [...(ans?.text ?? "").matchAll(/m[2-9]/g)][0]?.[0]; k = from(); say("hello there"); await until(() => said(/ECHO/, k));
+check(m9 && calls.at(-1).model === m9 && !calls.some(c => lastUser(c.messages).includes(pick.label)), "a tap on a model switches to it, without bothering the agent");
+k = from(); say("/model"); mu = await until(() => log.slice(k).find(l => l.buttons)); check(mu?.buttons?.[0]?.label === "Choose a model", "/model has a button to the list");
+k = from(); say("hello there"); await until(() => said(/ECHO/, k)); k = from(); say("Choose a model"); await until(() => log.slice(k).length);
+check(!log.slice(k).some(l => l.buttons), "once something else is written, the old menu's words are ordinary words again");
+k = from(); say("/model sim/m1 -s"); await until(() => log.slice(k).length); await sleep(300);
+if (process.env.MENUS) for (const l of log.filter(l => /model|provider/i.test(l.text))) console.log(JSON.stringify(l).slice(0, 700));
 
 // A question from the agent: buttons, and the agent waits for the answer.
 k = from(); say("help me plan dinner"); let q = await until(() => log.slice(k).find(l => /Which food/.test(l.text)));

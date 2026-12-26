@@ -13,10 +13,11 @@ import { bluechatboxActions } from "./actions.js";
 import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import * as ap from "./approvals.js";
+import * as mn from "./menus.js";
 import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.17";
+const PLUGIN_VERSION = "0.9.18";
 const isStop = (t) => {
   try {
     return commandSdk.isAbortRequestText?.(t) === true;
@@ -33,7 +34,10 @@ function extractMessages(r) {
   return [];
 }
 function serverRow(m) {
-  if (m && typeof m === "object") delete m.decision;
+  if (m && typeof m === "object") {
+    delete m.decision;
+    delete m.menuMore;
+  }
   return m;
 }
 const MAX_MSG = 3900;
@@ -176,6 +180,19 @@ function withChoices(text, buttons) {
   return `${text.trimEnd()}
 
 ${lines.join("\n")}`;
+}
+function presentationMenu(out) {
+  const ready = out?.channelData?.bluechatbox?.menu;
+  if (Array.isArray(ready) && ready.length) return ready;
+  const items = [];
+  for (const blk of out?.presentation?.blocks ?? []) {
+    if (blk?.type !== "select") continue;
+    for (const o of blk.options ?? []) {
+      const reply = buttonReply(o);
+      if (reply && o.label) items.push({ label: String(o.label), reply: reply.slice(0, 200) });
+    }
+  }
+  return items.length ? mn.tidy(items) : void 0;
 }
 function questionText(out) {
   const blocks = out?.presentation?.blocks ?? [];
@@ -433,6 +450,8 @@ const bluechatboxPlugin = {
   ...ap.approvalCapability ? { approvalCapability: ap.approvalCapability } : {},
   // The shared `message` tool's actions on this chat: read, search, edit, delete, pin, polls.
   actions: bluechatboxActions,
+  // OpenClaw's model picker, as buttons.
+  commands: { ...basePlugin.commands ?? {}, ...mn.modelCommands },
   // Tells the agent it can send buttons here.
   agentPrompt: {
     ...basePlugin.agentPrompt,
@@ -945,6 +964,11 @@ const bluechatboxPlugin = {
           const a = ap.answer(lane, String(m.content ?? m.text ?? ""));
           if (a) m.content = a;
         }
+        if (creds.ownerUserId && String(m?.sender?.user_id ?? m?.user_id ?? m?.sender_id ?? "") === creds.ownerUserId) {
+          const t = mn.tap(creds, lane, String(m.content ?? m.text ?? ""));
+          if (t?.command) m.content = t.command;
+          if (t?.more) m.menuMore = t.more;
+        }
         if (typeof m?.seq === "number" && !m.decision) {
           if (done.get(lane)?.has(m.seq)) return;
           (open.get(lane) ?? open.set(lane, /* @__PURE__ */ new Set()).get(lane)).add(m.seq);
@@ -1007,6 +1031,11 @@ const bluechatboxPlugin = {
             const mid = String(m.id ?? m.message_id);
             lastInbound.byChat[chatId] = mid;
             if (group) gr.noteSeen(chatId, mid);
+          }
+          if (m.menuMore) {
+            const id2 = messageIdOf(await sendOne(client, chatId, "More choices:", void 0, signal, mn.open(creds, chatId, m.menuMore.items, m.menuMore.from)));
+            if (group) gr.noteSent(chatId, id2);
+            return;
           }
           const raw = String(m.content ?? m.text ?? "");
           let { text, items } = parseAttachments(raw);
@@ -1175,12 +1204,12 @@ ${card}` : card;
             if (!live.timer) live.timer = setTimeout(liveFlush, live.id ? Math.max(0, 1500 - (Date.now() - live.last)) : 400);
           };
           let replied = false;
-          const sendText = async (t, buttons, streaming = false) => {
+          const sendText = async (t, buttons, streaming = false, plain = false) => {
             task.lastOut = Date.now();
             const target = replied ? void 0 : await replyTarget();
             replied = true;
             try {
-              const r = await sendWithReply(client, chatId, t, target, void 0, buttons, streaming);
+              const r = plain ? await sendOne(client, chatId, t.slice(0, MAX_MSG), target, void 0, buttons) : await sendWithReply(client, chatId, t, target, void 0, buttons, streaming);
               if (group) gr.noteSent(chatId, messageIdOf(r));
               return r;
             } catch (e) {
@@ -1336,7 +1365,8 @@ ${m.your_person_instructions}]
                 try {
                   await (async () => {
                     dbg("deliver", { text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
-                    const buttons = presentationButtons(out);
+                    const list = presentationButtons(out) ? void 0 : presentationMenu(out);
+                    const buttons = list ? mn.open(creds, chatId, list) : presentationButtons(out);
                     const t = stripMediaLines(buttons ? presentationText(out) : out.text ?? "");
                     const files = payloadMedia(out);
                     if (files.length === 0) {
@@ -1352,7 +1382,7 @@ ${m.your_person_instructions}]
                       await liveFinish();
                       if (buttons) {
                         await finishStream();
-                        await sendText(body, buttons);
+                        await sendText(body, buttons, false, !!list);
                         return;
                       }
                       if (stream.id && stream.after !== lastInbound.byChat[chatId]) await finishStream();
@@ -1532,6 +1562,7 @@ export {
   dbg,
   noteModelCall,
   presentationButtons,
+  presentationMenu,
   questionText,
   splitText,
   stripMediaLines,

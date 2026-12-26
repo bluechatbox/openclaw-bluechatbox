@@ -13,11 +13,12 @@ import { bluechatboxActions } from "./actions.js";
 import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import * as ap from "./approvals.js";
+import * as mn from "./menus.js";
 import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.17";
+const PLUGIN_VERSION = "0.9.18";
 
 // "stop", "/stop", "please stop"… in the languages OpenClaw knows.
 const isStop = (t: string) => { try { return (commandSdk as any).isAbortRequestText?.(t) === true; } catch { return false; } };
@@ -36,7 +37,7 @@ function extractMessages(r: any): any[] {
 // A message row from the server. "decision" marks the owner's answer to a group request, which this plugin
 // makes itself (gr.takeDecisions); a row from the server never carries it.
 function serverRow(m: any): any {
-  if (m && typeof m === "object") delete m.decision;
+  if (m && typeof m === "object") { delete m.decision; delete m.menuMore; }
   return m;
 }
 
@@ -175,6 +176,17 @@ export function withChoices(text: string, buttons?: Btn[]): string {
   if (!missing.length) return text;
   const lines = missing.map(b => b.reply.startsWith("/") ? `• ${b.label}: ${b.reply}` : `• ${b.label}`);
   return `${text.trimEnd()}\n\n${lines.join("\n")}`;
+}
+// A list to tap through (menus.ts): OpenClaw's model picker, or a drop-down in a reply.
+export function presentationMenu(out: any): mn.Item[] | undefined {
+  const ready = out?.channelData?.bluechatbox?.menu;
+  if (Array.isArray(ready) && ready.length) return ready;
+  const items: mn.Item[] = [];
+  for (const blk of out?.presentation?.blocks ?? []) {
+    if (blk?.type !== "select") continue;
+    for (const o of blk.options ?? []) { const reply = buttonReply(o); if (reply && o.label) items.push({ label: String(o.label), reply: reply.slice(0, 200) }); }
+  }
+  return items.length ? mn.tidy(items) : undefined;
 }
 // A question the agent is waiting on (OpenClaw's ask_user). Its own text is written for typing a number back; here the
 // choices are buttons, and a tap sends the choice's words, which OpenClaw takes as the answer. So does anything typed.
@@ -401,6 +413,8 @@ export const bluechatboxPlugin: any = {
   ...(ap.approvalCapability ? { approvalCapability: ap.approvalCapability } : {}),
   // The shared `message` tool's actions on this chat: read, search, edit, delete, pin, polls.
   actions: bluechatboxActions,
+  // OpenClaw's model picker, as buttons.
+  commands: { ...((basePlugin as any).commands ?? {}), ...mn.modelCommands },
   // Tells the agent it can send buttons here.
   agentPrompt: {
     ...(basePlugin as any).agentPrompt,
@@ -833,6 +847,12 @@ export const bluechatboxPlugin: any = {
           const a = ap.answer(lane, String(m.content ?? m.text ?? ""));
           if (a) m.content = a;
         }
+        // The owner's tap on a menu (the model picker, say), in any chat.
+        if (creds.ownerUserId && String(m?.sender?.user_id ?? m?.user_id ?? m?.sender_id ?? "") === creds.ownerUserId) {
+          const t = mn.tap(creds, lane, String(m.content ?? m.text ?? ""));
+          if (t?.command) m.content = t.command;
+          if (t?.more) m.menuMore = t.more;
+        }
         if (typeof m?.seq === "number" && !m.decision) {
           if (done.get(lane)?.has(m.seq)) return;   // answered before the last restart
           (open.get(lane) ?? open.set(lane, new Set()).get(lane)!).add(m.seq);
@@ -888,6 +908,11 @@ export const bluechatboxPlugin: any = {
               const senderUser = String(m.sender?.username ?? "").replace(/^@/, "");
               const senderWho = senderUser ? `${senderName} (@${senderUser})` : senderName;
               if (m.id ?? m.message_id) { const mid = String(m.id ?? m.message_id); lastInbound.byChat[chatId] = mid; if (group) gr.noteSeen(chatId, mid); }
+              if (m.menuMore) {   // "More…" on a menu: the next few choices
+                const id2 = messageIdOf(await sendOne(client, chatId, "More choices:", undefined, signal, mn.open(creds, chatId, m.menuMore.items, m.menuMore.from)));
+                if (group) gr.noteSent(chatId, id2);
+                return;
+              }
               const raw = String(m.content ?? m.text ?? "");
               let { text, items } = parseAttachments(raw);
               const card = placeText(m);
@@ -1009,12 +1034,12 @@ export const bluechatboxPlugin: any = {
                 if (!live.timer) live.timer = setTimeout(liveFlush, live.id ? Math.max(0, 1500 - (Date.now() - live.last)) : 400);
               };
               let replied = false;
-              const sendText = async (t: string, buttons?: Btn[], streaming = false) => {
+              const sendText = async (t: string, buttons?: Btn[], streaming = false, plain = false) => {
                 task.lastOut = Date.now();
                 const target = replied ? undefined : await replyTarget();
                 replied = true;
                 try {
-                  const r = await sendWithReply(client, chatId, t, target, undefined, buttons, streaming);
+                  const r = plain ? await sendOne(client, chatId, t.slice(0, MAX_MSG), target, undefined, buttons) : await sendWithReply(client, chatId, t, target, undefined, buttons, streaming);
                   if (group) gr.noteSent(chatId, messageIdOf(r));
                   return r;
                 } catch (e: any) {
@@ -1100,7 +1125,8 @@ export const bluechatboxPlugin: any = {
                 deliver: async (out: any) => { if (/^\/approve\s/i.test(text.trim()) && /^✅ Approval \S+ submitted for /.test(String(out?.text ?? ""))) return;   // the card says so already
                   if (task.stopped) { dbg("muted after stop"); return; } task.lastOut = Date.now(); try { await (async () => {
                   dbg("deliver", { text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
-                  const buttons = presentationButtons(out);
+                  const list = presentationButtons(out) ? undefined : presentationMenu(out);
+                  const buttons = list ? mn.open(creds, chatId, list) : presentationButtons(out);
                   const t = stripMediaLines(buttons ? presentationText(out) : (out.text ?? ""));
                   const files = payloadMedia(out);
                   if (files.length === 0) {
@@ -1115,7 +1141,7 @@ export const bluechatboxPlugin: any = {
                     }
                     if (!buttons && shown.some(x => x.includes(squash(body)))) return;
                     await liveFinish();
-                    if (buttons) { await finishStream(); await sendText(body, buttons); return; }
+                    if (buttons) { await finishStream(); await sendText(body, buttons, false, !!list); return; }
                     // A further block of the same reply, soon after the last one: add it to that message.
                     // Not when the owner has written since: what comes next belongs below their words.
                     if (stream.id && stream.after !== lastInbound.byChat[chatId]) await finishStream();
