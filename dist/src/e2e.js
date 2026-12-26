@@ -124,7 +124,7 @@ async function guardedGet(url, limit, opts) {
     }
   }
 }
-const SENDS = /* @__PURE__ */ new Set(["send_message", "create_poll", "send_file", "edit_message", "new_chat", "set_chat_title", "report_scheduled_jobs"]);
+const SENDS = /* @__PURE__ */ new Set(["send_message", "create_poll", "send_file", "edit_message", "new_chat", "set_chat_title", "report_scheduled_jobs", "report_commands"]);
 function writeSecret(p, data) {
   fs.mkdirSync(path.dirname(p), { recursive: true, mode: 448 });
   const tmp = `${p}.${process.pid}.tmp`;
@@ -1193,6 +1193,10 @@ ${token}` : token;
     }
     return c.callRaw("report_scheduled_jobs", { ...args, jobs }, signal);
   }
+  /** The whole command list as one encrypted object: names of skills can say something about a person. */
+  async commandsEncrypted(c, args, signal) {
+    return c.callRaw("report_commands", { commands: [], e2e: await this.encTitle({ field: "commands", commands: args.commands ?? [] }) }, signal);
+  }
   /** Plain first; while the pair is encrypted (or the server says so), the encrypted form. */
   async titled(c, tool, args, enc2, signal) {
     if (await this.pairOn()) return enc2();
@@ -1382,6 +1386,7 @@ ${token}` : token;
       return this.titled(c, tool, args, async () => c.callRaw(tool, { ...rest, title_e2e: await this.encTitle({ title: String(title ?? "") }, String(args.chat_id)) }, signal), signal);
     }
     if (tool === "report_scheduled_jobs") return this.titled(c, tool, args, () => this.jobsEncrypted(c, args, signal), signal);
+    if (tool === "report_commands") return this.titled(c, tool, args, () => this.commandsEncrypted(c, args, signal), signal);
     if (tool === "search_messages") {
       const chat = String(args?.chat_id ?? this.creds.ownerChatId ?? "");
       if (chat && await this.onForSend(chat)) return this.searchLocal(c, chat, args, signal);

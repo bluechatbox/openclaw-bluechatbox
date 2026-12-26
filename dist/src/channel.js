@@ -14,6 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import * as ap from "./approvals.js";
 import * as mn from "./menus.js";
+import * as cl from "./commands.js";
 import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
@@ -546,6 +547,7 @@ const bluechatboxPlugin = {
       ap.start(ctx, client, async (c, chat, text, buttons) => messageIdOf(await sendOne(c, chat, text, void 0, void 0, buttons)), (t) => ctx.log?.warn?.(t));
       let e2eRef;
       let resyncBusy = false;
+      const cmds = { force: false };
       const resynced = /* @__PURE__ */ new Set();
       const resendTitles = async () => {
         for (const [id, ch] of sc.side.chats) {
@@ -570,6 +572,7 @@ const bluechatboxPlugin = {
               dbg("resync: not in the new group yet");
               continue;
             }
+            cmds.force = true;
             if (sc.side.on) {
               const jobs = await sc.collectJobs();
               if (jobs) await client.call("report_scheduled_jobs", { jobs }, signal);
@@ -873,6 +876,35 @@ const bluechatboxPlugin = {
         } else return;
         sc.persist();
       };
+      (async () => {
+        let sig = "", tick = 0, on = false, asked = -Infinity;
+        while (!signal.aborted) {
+          await new Promise((r) => setTimeout(r, 5e3));
+          tick += 5;
+          try {
+            if (!on && !cmds.force && tick - asked < 3600) continue;
+            if (on && !cmds.force && tick % 600) continue;
+            if (!on) {
+              asked = tick;
+              const who = await client.call("whoami", {}, signal);
+              on = !!who?.features?.command_list;
+              if (!on) {
+                cmds.force = false;
+                continue;
+              }
+            }
+            const force = cmds.force;
+            cmds.force = false;
+            const list = cl.collect(ctx.cfg, creds.ownerChatId), next = JSON.stringify(list);
+            if (!list || !force && next === sig) continue;
+            await client.call("report_commands", { commands: list }, signal);
+            sig = next;
+            ctx.log?.info?.(`bluechatbox: reported ${list.length} command(s)`);
+          } catch (e) {
+            if (!signal.aborted) dbg("commands", String(e?.message ?? e));
+          }
+        }
+      })();
       (async () => {
         let tick = 0, sig = "", sentAt = 0;
         while (!signal.aborted) {

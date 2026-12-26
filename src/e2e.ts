@@ -142,7 +142,7 @@ async function guardedGet(url: string, limit: number, opts: { signal?: AbortSign
   } finally { try { await release(); } catch {} }
 }
 
-const SENDS = new Set(["send_message", "create_poll", "send_file", "edit_message", "new_chat", "set_chat_title", "report_scheduled_jobs"]);
+const SENDS = new Set(["send_message", "create_poll", "send_file", "edit_message", "new_chat", "set_chat_title", "report_scheduled_jobs", "report_commands"]);
 
 /** Written like the credentials: owner-only file, replaced in one step. */
 function writeSecret(p: string, data: string | Uint8Array) {
@@ -1055,6 +1055,11 @@ export class E2e {
     return c.callRaw("report_scheduled_jobs", { ...args, jobs }, signal);
   }
 
+  /** The whole command list as one encrypted object: names of skills can say something about a person. */
+  private async commandsEncrypted(c: BcbClient, args: any, signal?: AbortSignal) {
+    return c.callRaw("report_commands", { commands: [], e2e: await this.encTitle({ field: "commands", commands: args.commands ?? [] }) }, signal);
+  }
+
   /** Plain first; while the pair is encrypted (or the server says so), the encrypted form. */
   private async titled(c: BcbClient, tool: string, args: any, enc: () => Promise<any>, signal?: AbortSignal) {
     if (await this.pairOn()) return enc();
@@ -1220,6 +1225,7 @@ export class E2e {
       return this.titled(c, tool, args, async () => c.callRaw(tool, { ...rest, title_e2e: await this.encTitle({ title: String(title ?? "") }, String(args.chat_id)) }, signal), signal);
     }
     if (tool === "report_scheduled_jobs") return this.titled(c, tool, args, () => this.jobsEncrypted(c, args, signal), signal);
+    if (tool === "report_commands") return this.titled(c, tool, args, () => this.commandsEncrypted(c, args, signal), signal);
     // Searching an encrypted chat happens here, over the decrypted messages: the words never go to the server.
     if (tool === "search_messages") {
       const chat = String(args?.chat_id ?? this.creds.ownerChatId ?? "");

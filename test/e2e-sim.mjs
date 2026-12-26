@@ -67,6 +67,7 @@ function api(tool, a) {
     return { chat_id: id };
   }
   if (tool === "set_chat_title") { if (srv.on && !a.title_e2e) throw new Error("…its title must be too"); Object.assign(srv.chats.get(a.chat_id), { title: a.title ?? "", title_e2e: a.title_e2e }); return { ok: true }; }
+  if (tool === "report_commands") { if (srv.on && (a.commands?.length || !a.e2e)) throw new Error("This chat is end-to-end encrypted, so the commands go inside e2e."); srv.commands = a; return { ok: true }; }
   if (tool === "report_scheduled_jobs") { if (srv.on && a.jobs.some(j => j.title || !j.e2e)) throw new Error("…its title must be too"); srv.jobs = a.jobs; return { ok: true }; }
   if (tool === "create_poll") { if (srv.on) throw new Error("This chat is end-to-end encrypted…"); return { message: { id: "plainpoll" } }; }
   if (tool === "list_owner_chats") return { chats: [...srv.chats.values()].map(c => structuredClone(c)) };
@@ -223,6 +224,10 @@ check(row.chat_id === r.chat_id && ownerRead(row).text === "Let's plan it", "its
 await client.call("report_scheduled_jobs", { jobs: [{ job_id: "j1", title: "Morning brief", schedule: "Every day at 8:00", paused: false }] });
 const jb = ownerTitle(srv.jobs[0].e2e);
 check(!srv.jobs[0].title && jb?.job_id === "j1" && jb.title === "Morning brief" && jb.schedule === "Every day at 8:00", "job title and schedule go out encrypted");
+const manyCommands = Array.from({ length: 150 }, (_, i) => ({ name: `skill_${i}`, description: "x".repeat(120), takes_text: true, group: "skill" }));
+await client.call("report_commands", { commands: manyCommands });
+{ const c = ownerTitle(srv.commands.e2e);
+  check(srv.commands.commands.length === 0 && c?.field === "commands" && c.commands.length === 150 && c.commands[3].name === "skill_3", `the command list goes out encrypted, as one object (${srv.commands.e2e.msg.length} characters for the longest list)`); }
 ownerSync();
 const renamed = { epoch: Number(web.epoch(g)), msg: b64(web.encrypt(g, enc.encode(JSON.stringify({ chat_id: MAIN, title: "Renamed by owner" })))) };
 Object.assign(side, { title: "", title_e2e: renamed });
@@ -378,6 +383,8 @@ ownerOff(); await e.state(MAIN, true);
 check(changed === false, "switching off is noticed (jobs get re-reported)");
 await client.call("report_scheduled_jobs", { jobs: [{ job_id: "j1", title: "Morning brief", schedule: "Every day at 8:00", paused: false }] });
 check(srv.jobs[0].title === "Morning brief", "jobs go plain again while off");
+await client.call("report_commands", { commands: manyCommands.slice(0, 2) });
+check(srv.commands.commands.length === 2 && !srv.commands.e2e, "...and so does the command list");
 srv.on = true; await e.state(MAIN, true);
 
 // 4d. Off and on again starts a new group (generation 1): the agent drops its copy and rejoins.

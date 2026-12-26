@@ -14,6 +14,7 @@ import * as sc from "./sidechats.js";
 import * as gr from "./groups.js";
 import * as ap from "./approvals.js";
 import * as mn from "./menus.js";
+import * as cl from "./commands.js";
 import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
@@ -503,6 +504,7 @@ export const bluechatboxPlugin: any = {
       // list and the cards of running tasks. Marked on the server, so it also happens after a restart.
       let e2eRef: E2e | undefined;
       let resyncBusy = false;
+      const cmds = { force: false };
       const resynced = new Set<string>();   // chat|since already handled (the event and a poll can both list one switch)
       // Side-chat titles this agent can read, sent again in the current mode (the owner's device that
       // switched may not be able to read them all, e.g. one added after a title was set).
@@ -523,6 +525,7 @@ export const bluechatboxPlugin: any = {
             const key = `${it.chat_id}|${it.since ?? ""}`;
             if (resynced.has(key)) continue;
             if (!(await e.prepareResync())) { dbg("resync: not in the new group yet"); continue; }
+            cmds.force = true;
             if (sc.side.on) {
               const jobs = await sc.collectJobs(); if (jobs) await client.call("report_scheduled_jobs", { jobs }, signal);
               // Switching on: titles this agent already held from before the switch are sent again encrypted.
@@ -771,6 +774,23 @@ export const bluechatboxPlugin: any = {
         } else return;
         sc.persist();
       };
+      // The list of commands for "/" in the apps: at the start, when it changes, and after encryption is switched.
+      (async () => {
+        let sig = "", tick = 0, on = false, asked = -Infinity;
+        while (!signal.aborted) {
+          await new Promise(r => setTimeout(r, 5000)); tick += 5;
+          try {
+            if (!on && !cmds.force && tick - asked < 3600) continue;
+            if (on && !cmds.force && tick % 600) continue;
+            if (!on) { asked = tick; const who: any = await client.call("whoami", {}, signal); on = !!who?.features?.command_list; if (!on) { cmds.force = false; continue; } }
+            const force = cmds.force; cmds.force = false;
+            const list = cl.collect(ctx.cfg, creds.ownerChatId!), next = JSON.stringify(list);
+            if (!list || (!force && next === sig)) continue;
+            await client.call("report_commands", { commands: list }, signal);
+            sig = next; ctx.log?.info?.(`bluechatbox: reported ${list.length} command(s)`);
+          } catch (e: any) { if (!signal.aborted) dbg("commands", String(e?.message ?? e)); }
+        }
+      })();
       // Keeps BlueChatBox's Scheduled list in step with OpenClaw cron, and notices when side chats are turned on.
       (async () => {
         let tick = 0, sig = "", sentAt = 0;

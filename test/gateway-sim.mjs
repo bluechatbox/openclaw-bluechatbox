@@ -7,7 +7,7 @@ const state = fs.mkdtempSync(path.join(os.tmpdir(), "bcb-gateway-sim-"));
 const MAIN = "11111111-1111-4111-8111-111111111111", GROUP = "22222222-2222-4222-8222-222222222222", OWNER = "33333333-3333-4333-8333-333333333333", AGENT = "44444444-4444-4444-8444-444444444444", FRIEND = "55555555-5555-4555-8555-555555555555";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const t0 = Date.now(), at = () => ((Date.now() - t0) / 1000).toFixed(1) + "s";
-const deleted = [];
+const deleted = [], reported = [];
 const log = [];   // everything the agent posted: { at, chat, text, buttons, id }
 let seq = 0; const msgs = []; const wake = new Set();
 const json = (res, o, code = 200) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
@@ -19,7 +19,8 @@ export function say(text, { chat = MAIN, from = OWNER, name = "Alex", button } =
   msgs.push(m); for (const w of wake) w(); return m;
 }
 const tools = {
-  whoami: () => ({ user_id: AGENT, username: "a_claw", name: "Claw", claimed: true, owner: { user_id: OWNER, name: "Alex" }, features: { long_tasks: true, side_chats: false } }),
+  whoami: () => ({ user_id: AGENT, username: "a_claw", name: "Claw", claimed: true, owner: { user_id: OWNER, name: "Alex" }, features: { long_tasks: true, side_chats: false, command_list: true } }),
+  report_commands: a => { reported.push(a.commands); return { commands: a.commands.length }; },
   set_capabilities: () => ({}), set_typing: () => ({}), mark_read: () => ({}), react_to_message: () => ({}),
   e2e: a => a.action === "state" ? { available: false } : {},
   list_owner_chats: () => ({ chats: [{ chat_id: MAIN, is_main: true, title: "" }] }),
@@ -169,6 +170,13 @@ check(log.slice(k).filter(l => /NOTED Tuesday|ECHO Tuesday/.test(l.text)).length
 k = from(); await slow(); t = Date.now(); say("stop");
 check(await until(() => log.slice(k).find(l => /abort|stop/i.test(l.text) && !l.buttons), 5000), `"stop" is heard while a task runs (${((Date.now() - t) / 1000).toFixed(1)} s)`);
 await sleep(7000); check(!said(/RESULT|NOTED/, k), "...and the task doesn't finish");
+
+// The list for "/".
+check(await until(() => reported[0], 10000), "the agent's commands are reported");
+const names = reported[0]?.map(c => c.name) ?? [], sk = reported[0]?.findIndex(c => c.group === "skill");
+check(names.slice(0, 8).join() === "new,status,model,stop,compact,think,usage,help" && !names.includes("approve") && !names.includes("side") && new Set(names).size === names.length, "...everyday ones first, none twice, none that cards do");
+check(sk > 20 && reported[0].slice(sk).every(c => c.group === "skill") && reported[0].every(c => c.name.length <= 32 && c.description.length <= 120 && typeof c.takes_text === "boolean"), "...skills after them, all within the limits");
+if (process.env.MENUS) console.log(reported[0]?.length, JSON.stringify(reported[0]).length, JSON.stringify(reported[0].slice(0, 3)));
 
 // The model picker.
 k = from(); say("/models"); let mu = await until(() => log.slice(k).find(l => l.buttons));
