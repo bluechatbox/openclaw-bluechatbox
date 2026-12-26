@@ -214,6 +214,7 @@ check(await until(() => reported[0], 10000), "the agent's commands are reported"
 const names = reported[0]?.map(c => c.name) ?? [], sk = reported[0]?.findIndex(c => c.group === "skill");
 check(names.slice(0, 8).join() === "new,status,model,stop,compact,think,usage,help" && !names.includes("approve") && !names.includes("side") && new Set(names).size === names.length, "...everyday ones first, none twice, none that cards do");
 check(sk > 20 && reported[0].slice(sk).every(c => c.group === "skill") && reported[0].every(c => c.name.length <= 32 && c.description.length <= 120 && typeof c.takes_text === "boolean"), "...skills after them, all within the limits");
+check(["new", "status", "model", "stop", "help"].every(n => reported[0].find(c => c.name === n)?.takes_text === false) && reported[0].find(c => c.name === "think")?.takes_text, "...a tap sends the everyday ones at once");
 if (process.env.MENUS) console.log(reported[0]?.length, JSON.stringify(reported[0]).length, JSON.stringify(reported[0].slice(0, 3)));
 
 // The model picker.

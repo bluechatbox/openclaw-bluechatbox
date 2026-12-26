@@ -13,6 +13,8 @@ export type Command = { name: string; description: string; takes_text: boolean; 
 const FIRST = ["new", "status", "model", "stop", "compact", "think", "usage", "help"];
 // Done by cards, or about groups and delivery rather than something to ask for.
 const HIDDEN = new Set(["approve", "activation", "send"]);
+// Words can follow these, but they hardly ever do: a tap sends them at once. (/model then shows its buttons.)
+const AT_ONCE = new Set(["new", "status", "model", "stop", "compact", "help", "usage", "whoami", "commands"]);
 const line = (t: unknown, n: number) => { const s = String(t ?? "").replace(/\s+/g, " ").trim(); return s.length <= n ? s : s.slice(0, n - 1).trimEnd() + "…"; };
 
 export function arrange(specs: any[], skills: Set<string>): Command[] {
@@ -21,7 +23,7 @@ export function arrange(specs: any[], skills: Set<string>): Command[] {
     const name = String(s?.name ?? "").toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(name) || s.isAlias || HIDDEN.has(name) || seen.has(name)) continue;
     seen.add(name);
-    out.push({ name, description: line(s.description, 120), takes_text: !!s.acceptsArgs, group: skills.has(name) ? "skill" : "command" });
+    out.push({ name, description: line(s.description, 120), takes_text: !!s.acceptsArgs && !AT_ONCE.has(name), group: skills.has(name) ? "skill" : "command" });
   }
   const rank = (c: Command) => c.group === "skill" ? 1000 : FIRST.includes(c.name) ? FIRST.indexOf(c.name) : 100;
   return out.map((c, i) => ({ c, i })).sort((a, b) => rank(a.c) - rank(b.c) || (a.c.group === "skill" ? a.c.name.localeCompare(b.c.name) : a.i - b.i)).map(x => x.c).slice(0, 150);
