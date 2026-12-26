@@ -15,10 +15,11 @@ import * as gr from "./groups.js";
 import * as ap from "./approvals.js";
 import * as mn from "./menus.js";
 import * as cl from "./commands.js";
+import { asVoiceNote, ttsVoice } from "./voice.js";
 import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.18";
+const PLUGIN_VERSION = "0.9.19";
 const isStop = (t) => {
   try {
     return commandSdk.isAbortRequestText?.(t) === true;
@@ -255,7 +256,8 @@ async function dispatchDm(e) {
     extra: { ...e.peer.kind === "group" ? {} : { NativeDirectUserId: e.peer.id }, OriginatingChannel: e.channel }
   }));
   const { onModelSelected, ...pipeline } = O.createChannelMessageReplyPipeline({ cfg: e.cfg, agentId: route.agentId, channel: e.channel, accountId: route.accountId ?? e.accountId });
-  const norm = typeof P.normalizeOutboundReplyPayload === "function" ? P.normalizeOutboundReplyPayload : (x) => x;
+  const tidy = typeof P.normalizeOutboundReplyPayload === "function" ? P.normalizeOutboundReplyPayload : (x) => x;
+  const norm = (x) => ({ ...tidy(x), ...x?.audioAsVoice === true ? { audioAsVoice: true } : {}, ...typeof x?.spokenText === "string" ? { spokenText: x.spokenText } : {} });
   let adoptedAt = 0;
   const turn = I.dispatchChannelInboundTurn({
     cfg: e.cfg,
@@ -327,10 +329,10 @@ class NotForGroup extends Error {
     super("I can only share files from my computer here when my owner asks for them.");
   }
 }
-async function sendOneFile(c, chatId, src, caption, from) {
+async function sendOneFile(c, chatId, src, caption, from, voice = false) {
   if (caption) caption = bcbBullets(caption);
   if (caption && caption.length > MAX_MSG) {
-    const r = await sendOneFile(c, chatId, src, void 0, from);
+    const r = await sendOneFile(c, chatId, src, void 0, from, voice);
     await sendWithReply(c, chatId, caption);
     return r;
   }
@@ -338,7 +340,8 @@ async function sendOneFile(c, chatId, src, caption, from) {
     return await c.call("send_file", { chat_id: chatId, url: src, ...caption ? { caption } : {} });
   }
   if (!sc.isOwnerChat(chatId) && chatId !== loadCreds()?.ownerChatId && !gr.ownerFileTurn(chatId, from.sessionKey, (k) => sc.isOwnerSession(from.cfg, k))) throw new NotForGroup();
-  const f = readLocalFile(src.replace(/^file:\/\//, ""));
+  const read = readLocalFile(src.replace(/^file:\/\//, ""));
+  const f = voice ? await asVoiceNote(read) : read;
   return await c.call("send_file", { chat_id: chatId, data_base64: f.data, filename: f.filename, ...f.mime ? { mime_type: f.mime } : {}, ...caption ? { caption } : {} });
 }
 function payloadMedia(out) {
@@ -409,7 +412,7 @@ const basePlugin = createChatChannelPlugin({
         const files = payloadMedia(out);
         const chat = chatFor(ctx, creds);
         let r;
-        for (let i = 0; i < files.length; i++) r = await sendOneFile(c, chat, files[i], i === 0 && !buttons && text.trim() ? text : void 0, ctx);
+        for (let i = 0; i < files.length; i++) r = await sendOneFile(c, chat, files[i], i === 0 && !buttons && text.trim() ? text : void 0, ctx, !!out.audioAsVoice);
         if (text.trim() && (buttons || !files.length)) r = await sendWithReply(c, chat, text, ctx.replyToId ?? out.replyToId, void 0, buttons);
         return { channel: ID, messageId: String(messageIdOf(r) ?? Date.now()) };
       }
@@ -438,7 +441,7 @@ const basePlugin = createChatChannelPlugin({
         const c = new BcbClient(creds);
         const src = params.filePath ?? params.mediaPath ?? params.path ?? params.mediaUrl ?? params.url;
         if (!src) throw new Error("BlueChatBox sendMedia got no file or URL");
-        const r = await sendOneFile(c, chatFor(params, creds), String(src), params.text || params.caption || void 0, params);
+        const r = await sendOneFile(c, chatFor(params, creds), String(src), params.text || params.caption || void 0, params, !!params.audioAsVoice);
         return { messageId: String(r?.message?.id ?? r?.id ?? Date.now()) };
       }
     }
@@ -447,7 +450,7 @@ const basePlugin = createChatChannelPlugin({
 const bluechatboxPlugin = {
   ...basePlugin,
   // blockStreaming: with streaming on, a reply arrives in blocks; the plugin grows one message from them.
-  capabilities: { ...basePlugin.capabilities, blockStreaming: true },
+  capabilities: { ...basePlugin.capabilities, blockStreaming: true, tts: { voice: ttsVoice } },
   ...ap.approvalCapability ? { approvalCapability: ap.approvalCapability } : {},
   // The shared `message` tool's actions on this chat: read, search, edit, delete, pin, polls.
   actions: bluechatboxActions,
@@ -1396,7 +1399,7 @@ ${m.your_person_instructions}]
                 task.lastOut = Date.now();
                 try {
                   await (async () => {
-                    dbg("deliver", { text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
+                    dbg("deliver", { voice: !!out?.audioAsVoice, text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
                     const list = presentationButtons(out) ? void 0 : presentationMenu(out);
                     const buttons = list ? mn.open(creds, chatId, list) : presentationButtons(out);
                     const t = stripMediaLines(buttons ? presentationText(out) : out.text ?? "");
@@ -1459,9 +1462,13 @@ ${body}`;
                     let refused = "";
                     for (let i = 0; i < files.length; i++) {
                       try {
-                        await sendOneFile(client, chatId, files[i], i === 0 && caption.trim() ? caption : void 0, { cfg: ctx.cfg, sessionKey: group ? groupSession : void 0 });
+                        await sendOneFile(client, chatId, files[i], i === 0 && caption.trim() ? caption : void 0, { cfg: ctx.cfg, sessionKey: group ? groupSession : void 0 }, !!out.audioAsVoice);
                       } catch (e) {
                         if (e instanceof NotForGroup) {
+                          if (out.audioAsVoice && out.spokenText) {
+                            if (!onScreen) await sendText(caption.trim() || String(out.spokenText));
+                            continue;
+                          }
                           refused = e.message;
                           continue;
                         }

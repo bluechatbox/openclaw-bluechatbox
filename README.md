@@ -50,6 +50,8 @@ When you react to a message in the chat (👍, ❤️, 👎…), your agent gets
 ## Voice notes
 Voice notes you send reach your agent as audio files. OpenClaw turns them into text only if a speech-to-text option is set up on the computer running the gateway (a provider such as OpenAI or Groq, or a local tool such as Whisper). Without one, your agent will tell you it received the voice note but can't hear it. See OpenClaw's audio documentation for setup.
 
+Your agent can answer with voice notes too. Set up speech in OpenClaw ([text-to-speech](https://docs.openclaw.ai/tools/tts)), then send `/tts audio Hello` to try it or `/tts chat on` to hear every reply in that chat. Voice notes are made with `ffmpeg` on the computer running the gateway; without it, speech arrives as an audio file you can play.
+
 ## Agent tools
 Your agent can work with your chat the way you can:
 - With OpenClaw's message tool: read earlier messages, delete its own messages, pin and unpin messages (and list the pinned ones), and create polls (up to 10 options, closing after 1 hour to 1 week).

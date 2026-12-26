@@ -1,13 +1,13 @@
 // The plugin inside a real OpenClaw gateway, with a stand-in BlueChatBox server and a scripted model.
 // Its own throwaway state folder and port: it never touches ~/.openclaw or bluechatbox.com.
 // Run after `npm run build`: node test/gateway-sim.mjs   (needs `openclaw` on the PATH; VERBOSE=1 shows the gateway's log)
-import http from "node:http"; import fs from "node:fs"; import os from "node:os"; import path from "node:path"; import { spawn } from "node:child_process"; import crypto from "node:crypto";
+import http from "node:http"; import fs from "node:fs"; import os from "node:os"; import path from "node:path"; import { spawn, execFileSync } from "node:child_process"; import crypto from "node:crypto";
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const state = fs.mkdtempSync(path.join(os.tmpdir(), "bcb-gateway-sim-"));
 const MAIN = "11111111-1111-4111-8111-111111111111", GROUP = "22222222-2222-4222-8222-222222222222", OWNER = "33333333-3333-4333-8333-333333333333", AGENT = "44444444-4444-4444-8444-444444444444", FRIEND = "55555555-5555-4555-8555-555555555555";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const t0 = Date.now(), at = () => ((Date.now() - t0) / 1000).toFixed(1) + "s";
-const deleted = [], reported = [];
+const deleted = [], reported = [], files = [];
 const log = [];   // everything the agent posted: { at, chat, text, buttons, id }
 let seq = 0; const msgs = []; const wake = new Set();
 const json = (res, o, code = 200) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
@@ -27,6 +27,7 @@ const tools = {
   read_messages: a => ({ messages: msgs.filter(m => m.chat_id === a.chat_id).slice(-(a.limit ?? 50)) }),
   ask_owner: () => ({ decision: "allowed" }),
   delete_message: a => { deleted.push(a.message_id); return { deleted: true }; },
+  send_file: a => { const id = crypto.randomUUID(); ++seq; files.push({ at: at(), chat: a.chat_id, name: a.filename, mime: a.mime_type, caption: a.caption ?? "", bytes: a.data_base64?.length ?? 0 }); return { message: { id, seq } }; },
   send_message: a => { const m = { id: crypto.randomUUID(), chat_id: a.chat_id, seq: ++seq, content: a.content, is_ai: true, is_mine: true, sender: { user_id: AGENT, name: "Claw", is_agent: true } }; msgs.push(m); log.push({ at: at(), chat: a.chat_id, id: m.id, text: a.content, buttons: a.buttons, task: a.task }); return { message: { id: m.id, seq: m.seq } }; },
   edit_message: a => { const m = msgs.find(x => x.id === a.message_id); if (m) m.content = a.content; const l = log.find(x => x.id === a.message_id); if (l) { l.text = a.content; if (a.task) l.task = a.task; } return { edited: true }; },
   wait_for_messages: async a => {
@@ -65,6 +66,7 @@ const model = http.createServer(async (req, res) => {
 const listen = s => new Promise(r => s.listen(0, "127.0.0.1", () => r(s.address().port)));
 
 /* ---------------------------------------------------------------- the gateway */
+const speech = { auto: "off", provider: "tts-local-cli", providers: { "tts-local-cli": { command: "ffmpeg", args: ["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=duration=7", "{{OutputPath}}"], outputFormat: "mp3", timeoutMs: 20000 } } };
 let gw;
 export async function start(extra = {}) {
   const pb = await listen(bcb), pm = await listen(model); const port = 21000 + Math.floor(Math.random() * 8000);
@@ -76,6 +78,7 @@ export async function start(extra = {}) {
     agents: { defaults: { model: { primary: "sim/m1" }, workspace: path.join(state, "workspace") } },
     tools: { toolSearch: false, exec: { host: "gateway", security: "allowlist", ask: "always" } },
     gateway: { mode: "local", port, bind: "loopback", auth: { mode: "token", token: "sim" } },
+    tts: speech,
     commands: { ownerAllowFrom: [`bluechatbox:${MAIN}`] }, ...extra,
   };
   fs.writeFileSync(path.join(state, "openclaw.json"), JSON.stringify(cfg, null, 1));
@@ -105,7 +108,7 @@ let n = 0, bad = 0; const check = (c, what) => { n++; if (!c) bad++; console.log
 // What people wrote since the agent last spoke (OpenClaw adds context of its own as user messages).
 const lastUser = ms => { let i = ms.length - 1; while (i >= 0 && ms[i].role !== "assistant") i--; return ms.slice(i + 1).filter(m => m.role === "user").map(textOf).join("\n"); };
 process.on("uncaughtException", e => { console.error(e); process.exitCode = 1; stop(); });
-await start();
+await start(process.env.ONLY === "groupvoice" ? { tts: { ...speech, auto: "always" } } : {});
 console.log(`gateway up (${at()})`);
 setScript(async ms => {
   const last = ms[ms.length - 1], u = lastUser(ms);
@@ -115,6 +118,9 @@ setScript(async ms => {
   if (last.role === "tool") return { text: `RESULT ${textOf(last).slice(0, 200)}` };
   if (last.role !== "tool" && ms.slice(-5).some(m => m.role === "tool" && /may have had side effects/.test(textOf(m)))) return { text: "RESUMED the slow job" };
   if (/think it over/.test(u)) { await sleep(4000); return { text: "THOUGHT about it" }; }
+  if (last.role !== "tool" && /your voice tool/.test(u)) return { tool: "tts", args: { text: "Here is what I found out for you." } };
+  if (last.role !== "tool" && /post the clip/.test(u)) return { tool: "message", args: { action: "send", message: "", media: path.join(state, "workspace", "clip.mp3"), ...(/as voice/.test(u) ? { asVoice: true } : {}) } };
+  if (/longer story/.test(u)) return { text: "STORY: once upon a time there was a small boat, and it sailed to the other side of the lake." };
   if (/from a friend/.test(u)) return { text: "FRIEND answered" };
   if (/slow job/.test(u)) return { tool: "exec", args: { command: "sleep 6; echo slow-done" } };
   if (/run the command/.test(u)) return { tool: "exec", args: { command: "echo hello-from-bcb" } };
@@ -125,6 +131,38 @@ const from = () => log.length;                                      // where to 
 const said = (re, n) => log.slice(n).find(l => re.test(l.text));
 const ask = async () => { const n = from(); say("please run the command"); return until(() => log.slice(n).find(l => l.buttons?.some(b => b.label === "Allow once"))); };
 const reply = (card, d) => card?.buttons?.find(b => b.label === { "allow-once": "Allow once", deny: "Don't allow" }[d])?.reply;
+// Spoken replies (needs ffmpeg): voice notes, not music files.
+const voices = async () => {
+  const isNote = f => f?.name === "Voice note 0:07.m4a" && f.mime === "audio/mp4" && f.bytes > 1000;
+  let f = files.length; say("/tts audio Hello from OpenClaw");
+  check(isNote(await until(() => files[f], 15000)), "/tts audio arrives as a voice note with its length");
+  f = files.length; let k = from(); say("/tts chat on"); await until(() => log.length > k, 10000); await sleep(500);
+  f = files.length; k = from(); say("tell me a longer story");
+  check(isNote(await until(() => files[f], 15000)), "with speech switched on, a reply is spoken too");
+  await sleep(1500);
+  const shownAs = log.slice(k).filter(l => /STORY/.test(l.text)).length + files.slice(f).filter(x => /STORY/.test(x.caption)).length;
+  check(shownAs === 1 && files.length === f + 1, "...and its words show once");
+  if (process.env.CALLS) console.log(JSON.stringify(log.slice(k)), JSON.stringify(files.slice(f)));
+  say("/tts chat off"); await sleep(2500);
+  f = files.length; say("say it with your voice tool");
+  check(isNote(await until(() => files[f], 15000)), "the agent's own speech tool sends a voice note too");
+  const mp3 = path.join(state, "workspace", "clip.mp3"); execFileSync("ffmpeg", ["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=duration=7", mp3]);
+  await sleep(1500); f = files.length; say("post the clip as voice");
+  check(isNote(await until(() => files[f], 15000)), "a sound file sent with asVoice is a voice note");
+  await sleep(1500); f = files.length; say("post the clip as a song");
+  check((await until(() => files[f], 15000))?.name.endsWith(".mp3"), "...and without it stays the file it is");
+  await sleep(1500);
+};
+if (only === "voice") { await voices(); console.log(bad ? `${bad} of ${n} FAILED` : `All ${n} checks passed.`); process.exitCode = bad ? 1 : 0; stop(); await sleep(4000); }
+if (only === "groupvoice") {   // speech always on
+  let f = files.length, k = from(); say("Claw, a question from a friend", { chat: GROUP, from: FRIEND, name: "Sam" });
+  check(await until(() => said(/FRIEND answered/, k), 15000), "a friend's question in a group is answered in words"); await sleep(5000);
+  check(log.slice(k).length === 1 && files.length === f, "...once, with no sound file and no note about files");
+  k = from(); say("Claw, tell me a longer story", { chat: GROUP });
+  check((await until(() => files[f], 15000))?.name === "Voice note 0:07.m4a" && files[f].chat === GROUP, "the owner's own question there is spoken");
+  if (process.env.CALLS) console.log(JSON.stringify(log), JSON.stringify(files));
+  console.log(bad ? `${bad} of ${n} FAILED` : `All ${n} checks passed.`); process.exitCode = bad ? 1 : 0; stop(); await sleep(4000);
+}
 if (only === "queue") {
   const slow = async () => { const n = from(); say("do the slow job please"); const c = await until(() => log.slice(n).find(l => l.buttons)); say(reply(c, "allow-once")); await sleep(1500); };
   let k = from(); say("/queue followup"); await until(() => log.length > k); await sleep(500);

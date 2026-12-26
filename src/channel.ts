@@ -15,11 +15,12 @@ import * as gr from "./groups.js";
 import * as ap from "./approvals.js";
 import * as mn from "./menus.js";
 import * as cl from "./commands.js";
+import { asVoiceNote, ttsVoice } from "./voice.js";
 import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.18";
+const PLUGIN_VERSION = "0.9.19";
 
 // "stop", "/stop", "please stop"… in the languages OpenClaw knows.
 const isStop = (t: string) => { try { return (commandSdk as any).isAbortRequestText?.(t) === true; } catch { return false; } };
@@ -238,7 +239,9 @@ async function dispatchDm(e: any) {
     extra: { ...(e.peer.kind === "group" ? {} : { NativeDirectUserId: e.peer.id }), OriginatingChannel: e.channel },
   }));
   const { onModelSelected, ...pipeline } = O.createChannelMessageReplyPipeline({ cfg: e.cfg, agentId: route.agentId, channel: e.channel, accountId: route.accountId ?? e.accountId });
-  const norm = typeof P.normalizeOutboundReplyPayload === "function" ? P.normalizeOutboundReplyPayload : (x: any) => x;
+  const tidy = typeof P.normalizeOutboundReplyPayload === "function" ? P.normalizeOutboundReplyPayload : (x: any) => x;
+  // The helper leaves out that a file is speech meant as a voice note, and the words spoken.
+  const norm = (x: any) => ({ ...tidy(x), ...(x?.audioAsVoice === true ? { audioAsVoice: true } : {}), ...(typeof x?.spokenText === "string" ? { spokenText: x.spokenText } : {}) });
   let adoptedAt = 0;
   const turn = I.dispatchChannelInboundTurn({
     cfg: e.cfg, channel: e.channel, accountId: route.accountId ?? e.accountId,
@@ -289,10 +292,10 @@ async function sendWithReply(c: BcbClient, chatId: string, content: string, repl
 class NotForGroup extends Error {
   constructor() { super("I can only share files from my computer here when my owner asks for them."); }
 }
-async function sendOneFile(c: BcbClient, chatId: string, src: string, caption: string | undefined, from: { cfg: any; sessionKey?: string }): Promise<any> {
+async function sendOneFile(c: BcbClient, chatId: string, src: string, caption: string | undefined, from: { cfg: any; sessionKey?: string }, voice = false): Promise<any> {
   if (caption) caption = bcbBullets(caption);
   if (caption && caption.length > MAX_MSG) {   // too long for a caption: send the file, then the text
-    const r = await sendOneFile(c, chatId, src, undefined, from);
+    const r = await sendOneFile(c, chatId, src, undefined, from, voice);
     await sendWithReply(c, chatId, caption);
     return r;
   }
@@ -303,7 +306,8 @@ async function sendOneFile(c: BcbClient, chatId: string, src: string, caption: s
   // someone else started, nor when it isn't known whose it is.
   if (!sc.isOwnerChat(chatId) && chatId !== loadCreds()?.ownerChatId
     && !gr.ownerFileTurn(chatId, from.sessionKey, k => sc.isOwnerSession(from.cfg, k))) throw new NotForGroup();
-  const f = readLocalFile(src.replace(/^file:\/\//, ""));
+  const read = readLocalFile(src.replace(/^file:\/\//, ""));
+  const f = voice ? await asVoiceNote(read) : read;
   return await c.call("send_file", { chat_id: chatId, data_base64: f.data, filename: f.filename, ...(f.mime ? { mime_type: f.mime } : {}), ...(caption ? { caption } : {}) });
 }
 
@@ -378,7 +382,7 @@ const basePlugin = createChatChannelPlugin<Account, any, any, 2>({
         const files = payloadMedia(out);
         const chat = chatFor(ctx, creds);
         let r: any;
-        for (let i = 0; i < files.length; i++) r = await sendOneFile(c, chat, files[i], i === 0 && !buttons && text.trim() ? text : undefined, ctx);
+        for (let i = 0; i < files.length; i++) r = await sendOneFile(c, chat, files[i], i === 0 && !buttons && text.trim() ? text : undefined, ctx, !!out.audioAsVoice);
         if (text.trim() && (buttons || !files.length)) r = await sendWithReply(c, chat, text, ctx.replyToId ?? out.replyToId, undefined, buttons);
         return { channel: ID, messageId: String(messageIdOf(r) ?? Date.now()) };
       },
@@ -399,7 +403,7 @@ const basePlugin = createChatChannelPlugin<Account, any, any, 2>({
         const c = new BcbClient(creds);
         const src = params.filePath ?? params.mediaPath ?? params.path ?? params.mediaUrl ?? params.url;
         if (!src) throw new Error("BlueChatBox sendMedia got no file or URL");
-        const r: any = await sendOneFile(c, chatFor(params, creds), String(src), params.text || params.caption || undefined, params);
+        const r: any = await sendOneFile(c, chatFor(params, creds), String(src), params.text || params.caption || undefined, params, !!params.audioAsVoice);
         return { messageId: String(r?.message?.id ?? r?.id ?? Date.now()) };
       },
     },
@@ -410,7 +414,7 @@ const basePlugin = createChatChannelPlugin<Account, any, any, 2>({
 export const bluechatboxPlugin: any = {
   ...basePlugin,
   // blockStreaming: with streaming on, a reply arrives in blocks; the plugin grows one message from them.
-  capabilities: { ...(basePlugin as any).capabilities, blockStreaming: true },
+  capabilities: { ...(basePlugin as any).capabilities, blockStreaming: true, tts: { voice: ttsVoice } },
   ...(ap.approvalCapability ? { approvalCapability: ap.approvalCapability } : {}),
   // The shared `message` tool's actions on this chat: read, search, edit, delete, pin, polls.
   actions: bluechatboxActions,
@@ -1144,7 +1148,7 @@ export const bluechatboxPlugin: any = {
                 assertAuthority: () => signal.throwIfAborted(),
                 deliver: async (out: any) => { if (/^\/approve\s/i.test(text.trim()) && /^✅ Approval \S+ submitted for /.test(String(out?.text ?? ""))) return;   // the card says so already
                   if (task.stopped) { dbg("muted after stop"); return; } task.lastOut = Date.now(); try { await (async () => {
-                  dbg("deliver", { text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
+                  dbg("deliver", { voice: !!out?.audioAsVoice, text: String(out?.text ?? "").slice(0, 80), presentation: out?.presentation, interactive: out?.interactive, media: payloadMedia(out).length, live: !!live.id });
                   const list = presentationButtons(out) ? undefined : presentationMenu(out);
                   const buttons = list ? mn.open(creds, chatId, list) : presentationButtons(out);
                   const t = stripMediaLines(buttons ? presentationText(out) : (out.text ?? ""));
@@ -1195,8 +1199,12 @@ export const bluechatboxPlugin: any = {
                   const failed: string[] = [];
                   let refused = "";   // said without the file's name
                   for (let i = 0; i < files.length; i++) {
-                    try { await sendOneFile(client, chatId, files[i], i === 0 && caption.trim() ? caption : undefined, { cfg: ctx.cfg, sessionKey: group ? groupSession : undefined }); }
-                    catch (e: any) { if (e instanceof NotForGroup) { refused = e.message; continue; } failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`); }
+                    try { await sendOneFile(client, chatId, files[i], i === 0 && caption.trim() ? caption : undefined, { cfg: ctx.cfg, sessionKey: group ? groupSession : undefined }, !!out.audioAsVoice); }
+                    catch (e: any) { if (e instanceof NotForGroup) {
+                        // OpenClaw's own reading of a reply, on someone else's turn: the words are enough.
+                        if (out.audioAsVoice && out.spokenText) { if (!onScreen) await sendText(caption.trim() || String(out.spokenText)); continue; }
+                        refused = e.message; continue;
+                      } failed.push(`${files[i].split("/").pop()}: ${String(e?.message ?? e).slice(0, 120)}`); }
                   }
                   if (refused) await sendText(caption.trim() ? `${caption}\n\n${refused}` : refused);
                   if (failed.length) await sendText(`${t.trim() ? t + "\n\n" : ""}I couldn't send: ${failed.join("; ")}`);
