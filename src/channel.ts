@@ -7,7 +7,7 @@ import * as payloadSdk from "openclaw/plugin-sdk/reply-payload";
 import * as systemEventSdk from "openclaw/plugin-sdk/system-event-runtime";
 import { parseAttachments, downloadAll, readLocalFile, DEFAULT_MAX_IN_MB, placeText } from "./media.js";
 import { E2e } from "./e2e.js";
-import { BcbClient, loadCreds, saveCreds } from "./client.js";
+import { BcbClient, confirmRemoved, forgetAgent, loadCreds, saveCreds } from "./client.js";
 import { lastInbound } from "./tools.js";
 import { bluechatboxActions } from "./actions.js";
 import * as sc from "./sidechats.js";
@@ -20,7 +20,7 @@ import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.20";
+const PLUGIN_VERSION = "0.9.21";
 
 // "stop", "/stop", "please stop"… in the languages OpenClaw knows.
 const isStop = (t: string) => { try { return (commandSdk as any).isAbortRequestText?.(t) === true; } catch { return false; } };
@@ -464,7 +464,10 @@ export const bluechatboxPlugin: any = {
       const creds = loadCreds();
       if (!creds?.ownerChatId) throw new Error("BlueChatBox not connected. Run: openclaw bluechatbox connect");
       const client = new BcbClient(creds);
-      const signal: AbortSignal = ctx.abortSignal;
+      // Ends with the gateway's own stop, or when the owner removes this agent in BlueChatBox.
+      const ending = new AbortController(), gatewayStop: AbortSignal = ctx.abortSignal;
+      if (gatewayStop.aborted) ending.abort(gatewayStop.reason); else gatewayStop.addEventListener("abort", () => ending.abort(gatewayStop.reason), { once: true });
+      const signal = ending.signal;
       const seen = new Set<string>();
       const cfgMb = Number(ctx.cfg?.agents?.defaults?.mediaMaxMb);
       const maxIn = (cfgMb > 0 ? cfgMb : DEFAULT_MAX_IN_MB) * 1024 * 1024;
@@ -1270,12 +1273,22 @@ export const bluechatboxPlugin: any = {
             }
           } catch (e: any) {
             if (signal.aborted) break;
+            if (await confirmRemoved(creds, e)) {
+              if (signal.aborted) break;
+              const said = `"${creds.agentName}" was removed in BlueChatBox. To connect again, run: openclaw bluechatbox connect`;
+              forgetAgent(creds);
+              ending.abort(new Error(said));
+              ctx.log?.error?.(`bluechatbox: ${said}`);
+              try { ctx.setStatus?.({ ...(ctx.getStatus?.() ?? {}), accountId: ctx.accountId ?? "default", running: false, connected: false, configured: false, lastError: said }); } catch {}
+              break;
+            }
             ctx.log?.warn?.(`bluechatbox poll error: ${e?.message ?? e}`);
             await new Promise(r => setTimeout(r, backoff)); backoff = Math.min(backoff * 2, 60000);
           }
         }
       })();
-      await new Promise<void>(res => signal.addEventListener("abort", () => res(), { once: true }));
+      // Still waits for the gateway after a removal: returning would make it start this chat again and again.
+      if (!gatewayStop.aborted) await new Promise<void>(res => gatewayStop.addEventListener("abort", () => res(), { once: true }));
     },
   }
 };

@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import readline from "node:readline/promises";
-import { BcbClient, clearCreds, loadCreds, saveCreds, signup } from "./client.js";
+import { accountRemoved, BcbClient, clearCreds, confirmRemoved, forgetAgent, greeting, loadCreds, refusedSignIn, saveCreds, signup } from "./client.js";
 async function confirm(q) {
   if (!process.stdin.isTTY) return false;
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -18,6 +18,11 @@ async function ask(q) {
 async function connect(name, opts = {}) {
   let creds = loadCreds();
   let owner = "";
+  if (creds && await accountRemoved(creds)) {
+    console.log(`"${creds.agentName}" was removed in BlueChatBox. Connecting a new agent.`);
+    forgetAgent(creds);
+    creds = null;
+  }
   if (!creds) {
     owner = (opts.owner ?? await ask("Your BlueChatBox username or email (press Enter if you don't have an account yet): ")).trim();
     creds = await signup(name, void 0, owner || void 0);
@@ -75,13 +80,19 @@ Claimed by ${claimedBy.name} (${claimedBy.user_id}). Is this you? [y/N] `);
       cur = execFileSync("openclaw", ["config", "get", "commands.ownerAllowFrom"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     } catch {
     }
-    if (!/^\[\s*"/.test(cur)) {
-      execFileSync("openclaw", ["config", "set", "commands.ownerAllowFrom", JSON.stringify([`bluechatbox:${creds.ownerChatId}`]), "--strict-json"], { stdio: "ignore" });
+    let owners = null;
+    try {
+      owners = JSON.parse(cur);
+    } catch {
+    }
+    const listed = Array.isArray(owners) && owners.length ? owners : [], mine = `bluechatbox:${creds.ownerChatId}`;
+    if (!listed.length && !/^\[\s*"/.test(cur) || listed.length && !listed.includes(mine) && listed.every((x) => /^bluechatbox:/.test(String(x)))) {
+      execFileSync("openclaw", ["config", "set", "commands.ownerAllowFrom", JSON.stringify([...listed, mine]), "--strict-json"], { stdio: "ignore" });
       console.log("You are now listed as the owner of this OpenClaw (commands.ownerAllowFrom), so commands like /login work from BlueChatBox.");
     }
   } catch {
   }
-  await c.call("send_message", { chat_id: creds.ownerChatId, content: "Hi! I'm your OpenClaw agent, now connected to BlueChatBox. What can I help you with?" });
+  await c.call("send_message", { chat_id: creds.ownerChatId, content: greeting(dm, "plain", "Hi! I'm your OpenClaw agent, now connected to BlueChatBox. What can I help you with?") });
   console.log("Done. If the OpenClaw gateway is running, restart it (openclaw gateway restart); otherwise start it. Then message your agent in BlueChatBox.");
 }
 async function status() {
@@ -97,7 +108,12 @@ async function status() {
     const w = await new BcbClient(creds).call("whoami");
     console.log(`BlueChatBox: reachable, signed in as ${w?.name ?? creds.agentName}${w?.claimed ? "" : " (not claimed yet)"}`);
   } catch (e) {
+    if (await confirmRemoved(creds, e)) {
+      console.log("BlueChatBox: this agent was removed. To connect again, run: openclaw bluechatbox connect");
+      return;
+    }
     console.log(`BlueChatBox: could not sign in (${String(e?.message ?? e).slice(0, 160)})`);
+    if (refusedSignIn(e)) console.log("If you removed this agent in BlueChatBox, run: openclaw bluechatbox disconnect, then: openclaw bluechatbox connect");
   }
   console.log("The OpenClaw gateway must be running for your agent to answer messages.");
 }

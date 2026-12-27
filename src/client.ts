@@ -40,6 +40,7 @@ export function loadCreds(): Creds | null {
   try { return JSON.parse(fs.readFileSync(credPath(), "utf8")); } catch { return null; }
 }
 export function saveCreds(c: Creds) {
+  if (removed.has(agentIdOf(c))) return;
   const p = credPath();
   fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
   fs.writeFileSync(p, JSON.stringify(c, null, 2), { mode: 0o600 });
@@ -61,12 +62,52 @@ export async function signup(name: string, baseUrl = DEFAULT_BASE, owner?: strin
   }));
   const t = b.credentials ?? b;
   if (!t.refresh_token || !t.access_token) throw new Error("Unexpected sign-up response from BlueChatBox");
+  hooks.call = undefined; hooks.e2eFile = undefined;   // a new agent: an earlier one's encryption isn't its
   return {
     baseUrl, agentName: name,
     refreshToken: t.refresh_token, accessToken: t.access_token,
     accessExpiresAt: Date.now() + ((t.expires_in ?? 3000) - 60) * 1000,
     claimCode: b.claim?.code, claimUri: b.claim?.claim_uri,
   };
+}
+
+// ---- An agent its owner removed --------------------------------------------------------------------
+// The owner can remove the agent in BlueChatBox, which deletes its account. The saved sign-in is given up only when
+// BlueChatBox says so in plain words ("agent_removed"), twice in a row: a short outage or a refused sign-in is not enough.
+const removed = new Set<string>();   // agents given up here: nothing saves or uses their sign-in again
+
+/** The agent's account id, from its access token ("" if there is none to read). */
+export function agentIdOf(c?: Creds | null): string {
+  try { return String(JSON.parse(Buffer.from(String(c?.accessToken).split(".")[1], "base64url").toString("utf8")).sub ?? ""); } catch { return ""; }
+}
+/** BlueChatBox refused the sign-in (it wasn't merely out of reach). */
+export const refusedSignIn = (e: unknown) => /Connect through OAuth|No profile|BlueChatBox 40[013]\b|MCP 40[13]\b|invalid_grant|invalid_token/.test(String((e as any)?.message ?? e));
+
+const saysRemoved = (e: unknown) => /(?:^|: )agent_removed:|"error":\s*"agent_removed"/.test(String((e as any)?.message ?? e));
+
+const askRemoved = async (c: Creds) => { try { await new BcbClient(c).callRaw("whoami"); return false; } catch (e) { return saysRemoved(e); } };
+export const removedTiming = { gap: 2000 };
+/** Whether this failure means the account is gone; asks BlueChatBox a second time before saying yes. */
+export async function confirmRemoved(c: Creds, e: unknown): Promise<boolean> {
+  if (removed.has(agentIdOf(c))) return true;
+  if (!saysRemoved(e)) return false;
+  await new Promise(r => setTimeout(r, removedTiming.gap));
+  return askRemoved(c);
+}
+/** Is a saved agent's account gone? */
+export const accountRemoved = async (c: Creds) => await askRemoved(c) && await confirmRemoved(c, "agent_removed:");
+/** Forgets a removed agent's sign-in, unless another agent has been connected here meanwhile. */
+export function forgetAgent(c: Creds) {
+  const id = agentIdOf(c);
+  if (!id) return;
+  removed.add(id);
+  if (agentIdOf(loadCreds()) === id) clearCreds();
+}
+
+/** The first hello, in the owner's language when BlueChatBox gives it. */
+export function greeting(dm: any, kind: "plain" | "while_running", english: string): string {
+  const t = dm?.greetings?.[kind];
+  return typeof t === "string" && t.trim() && t.length <= 1000 ? t.trim() : english;
 }
 
 export class BcbClient {
@@ -76,10 +117,11 @@ export class BcbClient {
 
   async token(): Promise<string> {
     const c = this.creds;
+    if (removed.has(agentIdOf(c))) throw new Error("This agent was removed in BlueChatBox.");
     if (c.accessToken && (c.accessExpiresAt ?? 0) > Date.now()) return c.accessToken;
     const b = await j(await fetch(`${c.baseUrl}/agent/token`, {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ refresh_token: c.refreshToken }),
+      body: JSON.stringify({ refresh_token: c.refreshToken, user_id: agentIdOf(c) || undefined }),   // with its id, a removed agent is told so
     }));
     const t = b.credentials ?? b;
     c.accessToken = t.access_token;

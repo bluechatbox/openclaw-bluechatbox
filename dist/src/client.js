@@ -12,6 +12,7 @@ function loadCreds() {
   }
 }
 function saveCreds(c) {
+  if (removed.has(agentIdOf(c))) return;
   const p = credPath();
   fs.mkdirSync(path.dirname(p), { recursive: true, mode: 448 });
   fs.writeFileSync(p, JSON.stringify(c, null, 2), { mode: 384 });
@@ -37,6 +38,8 @@ async function signup(name, baseUrl = DEFAULT_BASE, owner) {
   }));
   const t = b.credentials ?? b;
   if (!t.refresh_token || !t.access_token) throw new Error("Unexpected sign-up response from BlueChatBox");
+  hooks.call = void 0;
+  hooks.e2eFile = void 0;
   return {
     baseUrl,
     agentName: name,
@@ -47,6 +50,42 @@ async function signup(name, baseUrl = DEFAULT_BASE, owner) {
     claimUri: b.claim?.claim_uri
   };
 }
+const removed = /* @__PURE__ */ new Set();
+function agentIdOf(c) {
+  try {
+    return String(JSON.parse(Buffer.from(String(c?.accessToken).split(".")[1], "base64url").toString("utf8")).sub ?? "");
+  } catch {
+    return "";
+  }
+}
+const refusedSignIn = (e) => /Connect through OAuth|No profile|BlueChatBox 40[013]\b|MCP 40[13]\b|invalid_grant|invalid_token/.test(String(e?.message ?? e));
+const saysRemoved = (e) => /(?:^|: )agent_removed:|"error":\s*"agent_removed"/.test(String(e?.message ?? e));
+const askRemoved = async (c) => {
+  try {
+    await new BcbClient(c).callRaw("whoami");
+    return false;
+  } catch (e) {
+    return saysRemoved(e);
+  }
+};
+const removedTiming = { gap: 2e3 };
+async function confirmRemoved(c, e) {
+  if (removed.has(agentIdOf(c))) return true;
+  if (!saysRemoved(e)) return false;
+  await new Promise((r) => setTimeout(r, removedTiming.gap));
+  return askRemoved(c);
+}
+const accountRemoved = async (c) => await askRemoved(c) && await confirmRemoved(c, "agent_removed:");
+function forgetAgent(c) {
+  const id = agentIdOf(c);
+  if (!id) return;
+  removed.add(id);
+  if (agentIdOf(loadCreds()) === id) clearCreds();
+}
+function greeting(dm, kind, english) {
+  const t = dm?.greetings?.[kind];
+  return typeof t === "string" && t.trim() && t.length <= 1e3 ? t.trim() : english;
+}
 class BcbClient {
   constructor(creds) {
     this.creds = creds;
@@ -56,11 +95,13 @@ class BcbClient {
   rpcId = 1;
   async token() {
     const c = this.creds;
+    if (removed.has(agentIdOf(c))) throw new Error("This agent was removed in BlueChatBox.");
     if (c.accessToken && (c.accessExpiresAt ?? 0) > Date.now()) return c.accessToken;
     const b = await j(await fetch(`${c.baseUrl}/agent/token`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ refresh_token: c.refreshToken })
+      body: JSON.stringify({ refresh_token: c.refreshToken, user_id: agentIdOf(c) || void 0 })
+      // with its id, a removed agent is told so
     }));
     const t = b.credentials ?? b;
     c.accessToken = t.access_token;
@@ -127,9 +168,16 @@ function clearCreds() {
 export {
   BcbClient,
   DEFAULT_BASE,
+  accountRemoved,
+  agentIdOf,
   clearCreds,
+  confirmRemoved,
+  forgetAgent,
+  greeting,
   hooks,
   loadCreds,
+  refusedSignIn,
+  removedTiming,
   saveCreds,
   signup
 };
