@@ -92,7 +92,10 @@ Claimed by ${claimedBy.name} (${claimedBy.user_id}). Is this you? [y/N] `);
     }
   } catch {
   }
-  await c.call("send_message", { chat_id: creds.ownerChatId, content: greeting(dm, "plain", "Hi! I'm your OpenClaw agent, now connected to BlueChatBox. What can I help you with?") });
+  try {
+    await c.call("send_message", { chat_id: creds.ownerChatId, content: greeting(dm, "plain", "Hi! I'm your OpenClaw agent, now connected to BlueChatBox. What can I help you with?") });
+  } catch {
+  }
   console.log("Done. If the OpenClaw gateway is running, restart it (openclaw gateway restart); otherwise start it. Then message your agent in BlueChatBox.");
 }
 async function status() {

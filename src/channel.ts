@@ -20,7 +20,7 @@ import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.21";
+const PLUGIN_VERSION = "0.9.22";
 
 // "stop", "/stop", "please stop"… in the languages OpenClaw knows.
 const isStop = (t: string) => { try { return (commandSdk as any).isAbortRequestText?.(t) === true; } catch { return false; } };

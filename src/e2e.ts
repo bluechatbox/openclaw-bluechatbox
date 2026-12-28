@@ -210,6 +210,7 @@ export class E2e {
   private knownOn = new Map<string, boolean>();   // last confirmed on/off per chat (also saved in state.json)
   private lastOn?: boolean;
   active = false;
+  outside = false;   // only guards sends, never encrypts (see guardedCall)
   onChange?: (on: boolean) => void;
   onDevicesAdded?: () => void;
 
@@ -1174,7 +1175,9 @@ export class E2e {
         throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
       on = true;
     }
-    if (on) throw new Error("This chat is end-to-end encrypted, but encryption isn't ready on this computer yet, so nothing was sent. Try again in a minute.");
+    if (on) throw new Error(this.outside
+      ? "This chat is end-to-end encrypted, and only OpenClaw's running gateway can encrypt for it, so nothing was sent from here. Ask your agent in a chat to send it instead."
+      : "This chat is end-to-end encrypted, but encryption isn't ready on this computer yet, so nothing was sent. Try again in a minute.");
     return c.callRaw(tool, args, signal);
   }
 
@@ -1242,4 +1245,22 @@ export class E2e {
     }
     return c.callRaw(tool, args, signal);
   }
+}
+
+/** A tool call where no E2e runs (another process, or before the connection starts). The encryption state has one
+ *  owner, so nothing can be encrypted here, but the policy is the same: a send to a chat that's encrypted, held, or
+ *  can't be checked is refused (see notReady). Only reads the saved state. */
+export async function guardedCall(c: BcbClient, tool: string, args: any, signal?: AbortSignal): Promise<any> {
+  const owner = c.creds.ownerChatId;
+  if (!SENDS.has(tool) || !owner) return c.callRaw(tool, args, signal);
+  const e = new E2e(c, c.creds), chat = String(args?.chat_id ?? owner);
+  e.outside = true;
+  if (chat !== owner) {
+    // The owner's switch covers all of their chats with the agent, and not a group with other people. When it
+    // isn't known which this is, it counts as the owner's.
+    let own: Set<string> | undefined;
+    try { const r: any = await c.callRaw("list_owner_chats", {}, signal); own = new Set((r?.chats ?? []).map((x: any) => String(x?.chat_id))); } catch {}
+    e.isPairChat = id => !own || id === owner || own.has(id);
+  }
+  return e.call(c, tool, args, signal);
 }

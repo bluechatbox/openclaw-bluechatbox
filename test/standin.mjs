@@ -18,6 +18,8 @@ export const server = http.createServer(async (req, res) => {
   if (b.id === undefined) { res.writeHead(202); return res.end(); }
   const n = b.params?.name; st.calls.push({ n, a: b.params?.arguments });
   if (st.mode === "refused") return J(res, 200, { jsonrpc: "2.0", id: b.id, result: { isError: true, content: [{ type: "text", text: { removed: "agent_removed: this account no longer exists on BlueChatBox.", busy: "BlueChatBox couldn't check your sign-in just now. Try again in a moment.", old: "Connect through OAuth (app sign-in tokens aren't accepted), or use an AI-agent account from /agent/identity" }[says()] }] } });
+  const own = n === "e2e" ? st.e2e : n === "list_owner_chats" ? st.list : undefined;   // a test's own answers
+  if (own) { let v; try { v = { structuredContent: own(b.params?.arguments ?? {}) }; } catch (e) { v = { isError: true, content: [{ type: "text", text: e.message }] }; } return J(res, 200, { jsonrpc: "2.0", id: b.id, result: v }); }
   if (n === "wait_for_messages") await new Promise(r => setTimeout(r, 40));
   const out = { whoami: { user_id: "a", name: "Fox", claimed: true, owner: { user_id: "o", name: "Koala" }, features: {} }, wait_for_messages: { messages: [] }, open_owner_dm: { chat_id: "new-chat", ...(st.greetings ? { greetings: st.greetings } : {}) }, e2e: { available: false }, send_message: { message: { id: "m" } }, list_owner_chats: { chats: [] } }[n] ?? {};
   J(res, 200, { jsonrpc: "2.0", id: b.id, result: { structuredContent: out } });

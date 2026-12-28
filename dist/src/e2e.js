@@ -224,6 +224,8 @@ class E2e {
   // last confirmed on/off per chat (also saved in state.json)
   lastOn;
   active = false;
+  outside = false;
+  // only guards sends, never encrypts (see guardedCall)
   onChange;
   onDevicesAdded;
   /** Call once when the channel starts. Turns encryption handling on if the owner's account has
@@ -1328,7 +1330,7 @@ ${token}` : token;
         throw new Error(`Couldn't check whether this chat is end-to-end encrypted, so nothing was sent. Try again in a moment. (${e?.message ?? e})`);
       on = true;
     }
-    if (on) throw new Error("This chat is end-to-end encrypted, but encryption isn't ready on this computer yet, so nothing was sent. Try again in a minute.");
+    if (on) throw new Error(this.outside ? "This chat is end-to-end encrypted, and only OpenClaw's running gateway can encrypt for it, so nothing was sent from here. Ask your agent in a chat to send it instead." : "This chat is end-to-end encrypted, but encryption isn't ready on this computer yet, so nothing was sent. Try again in a minute.");
     return c.callRaw(tool, args, signal);
   }
   async call(c, tool, args, signal) {
@@ -1407,8 +1409,25 @@ ${token}` : token;
     return c.callRaw(tool, args, signal);
   }
 }
+async function guardedCall(c, tool, args, signal) {
+  const owner = c.creds.ownerChatId;
+  if (!SENDS.has(tool) || !owner) return c.callRaw(tool, args, signal);
+  const e = new E2e(c, c.creds), chat = String(args?.chat_id ?? owner);
+  e.outside = true;
+  if (chat !== owner) {
+    let own;
+    try {
+      const r = await c.callRaw("list_owner_chats", {}, signal);
+      own = new Set((r?.chats ?? []).map((x) => String(x?.chat_id)));
+    } catch {
+    }
+    e.isPairChat = (id) => !own || id === owner || own.has(id);
+  }
+  return e.call(c, tool, args, signal);
+}
 export {
   E2e,
   acceptOffLocally,
+  guardedCall,
   net
 };

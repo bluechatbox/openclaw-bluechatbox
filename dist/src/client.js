@@ -137,7 +137,7 @@ class BcbClient {
   }
   async call(tool, args = {}, signal) {
     if (hooks.call) return hooks.call(this, tool, args, signal);
-    return this.callRaw(tool, args, signal);
+    return (await import("./e2e.js")).guardedCall(this, tool, args, signal);
   }
   async callRaw(tool, args = {}, signal) {
     if (!this.sid) await this.init(signal);
