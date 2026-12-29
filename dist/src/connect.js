@@ -68,6 +68,7 @@ Claimed by ${claimedBy.name} (${claimedBy.user_id}). Is this you? [y/N] `);
   }
   const dm = await c.call("open_owner_dm");
   creds.ownerChatId = dm?.chat_id ?? dm?.id ?? (typeof dm === "string" ? dm : void 0);
+  if (creds.ownerChatId && !Object.keys(creds.cursors ?? {}).length) creds.cursors = { [creds.ownerChatId]: 0 };
   saveCreds(creds);
   console.log(`Connected to ${creds.ownerName}. Owner chat: ${creds.ownerChatId}`);
   try {

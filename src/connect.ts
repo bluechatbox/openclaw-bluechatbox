@@ -57,6 +57,8 @@ export async function connect(name: string, opts: { yes?: boolean; owner?: strin
   }
   const dm: any = await c.call("open_owner_dm");
   creds.ownerChatId = dm?.chat_id ?? dm?.id ?? (typeof dm === "string" ? dm : undefined);
+  // A new chat, read from its beginning: what the owner writes before the first start is answered, not skipped.
+  if (creds.ownerChatId && !Object.keys(creds.cursors ?? {}).length) creds.cursors = { [creds.ownerChatId]: 0 };
   saveCreds(creds);
   console.log(`Connected to ${creds.ownerName}. Owner chat: ${creds.ownerChatId}`);
   try { execFileSync("openclaw", ["config", "set", "channels.bluechatbox.enabled", "true"], { stdio: "ignore" }); } catch {}

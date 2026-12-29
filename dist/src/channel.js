@@ -19,7 +19,7 @@ import { asVoiceNote, ttsVoice } from "./voice.js";
 import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.22";
+const PLUGIN_VERSION = "0.9.23";
 const isStop = (t) => {
   try {
     return commandSdk.isAbortRequestText?.(t) === true;

@@ -1,7 +1,7 @@
 // Offline test: the owner removes the agent in BlueChatBox while the gateway runs (or BlueChatBox only hiccups).
 // Run after `npm run build`: node test/removed-sim.mjs
 import fs from "node:fs"; import os from "node:os"; import path from "node:path"; import { execFileSync } from "node:child_process";
-import { jwt, listen, st } from "./standin.mjs";
+import { EARLY, firstLook, jwt, listen, st } from "./standin.mjs";
 const dir = process.env.OPENCLAW_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "bcb-oc-removed-"));
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const base = await listen();
@@ -43,4 +43,6 @@ ok(fs.readFileSync(owners, "utf8") === '["bluechatbox:chat","bluechatbox:new-cha
 fs.writeFileSync(owners, '["telegram:1"]'); fs.rmSync(file); st.greetings = undefined; await connect("Fox 3", { yes: true, owner: "koala" });
 ok(fs.readFileSync(owners, "utf8") === '["telegram:1"]', "an owner list made for another app is left alone");
 ok(/^Hi! I'm your OpenClaw agent/.test(st.calls.findLast(c => c.n === "send_message")?.a.content), "without a greeting from BlueChatBox: the English one");
+st.early = EARLY; st.calls.length = 0; g = run(); await sleep(2500); g.stop.abort(); await g.done;
+ok(firstLook()?.["new-chat"] === 0, "what the owner wrote before the first start is read, not skipped");
 console.log(`\n${pass}/${pass + fail} passed`); process.exit(fail ? 1 : 0);
