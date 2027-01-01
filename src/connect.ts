@@ -16,6 +16,66 @@ async function ask(q: string): Promise<string> {
   return a;
 }
 
+/** A question whose usual answer is yes (Enter). Without a terminal nobody can answer, so it's no. */
+async function yesPlease(q: string): Promise<boolean> {
+  return !!process.stdin.isTTY && /^(y|yes|)$/i.test(await ask(q));
+}
+
+/** The link as a QR code to scan with a phone, where this OpenClaw can draw one. */
+async function showQr(link: string) {
+  if (!process.stdout.isTTY || (process.stdout.columns || 80) < 50) return;
+  try {
+    const { renderQrTerminal } = await import("openclaw/plugin-sdk/media-runtime") as any;
+    console.log(await renderQrTerminal(link, { small: true }));
+  } catch {}
+}
+
+export const waits = { step: 500, first: 10_000, more: 20_000, reload: 30_000, restart: 90_000 };
+// The gateway sends the first hello once it's listening, and then removes `hello` from the saved sign-in.
+async function answering(ms: number): Promise<boolean> {
+  for (const end = Date.now() + ms; ;) {
+    const c = loadCreds();
+    if (c?.ownerChatId && !c.hello) return true;
+    if (Date.now() >= end) return false;
+    await new Promise(r => setTimeout(r, waits.step));
+  }
+}
+
+const openclaw = (args: string[], show = false) =>
+  execFileSync("openclaw", args, { encoding: "utf8", timeout: 600_000, stdio: show ? "inherit" : ["ignore", "pipe", "ignore"] }) ?? "";
+
+/** Gets the running gateway to pick the new agent up. OpenClaw normally does that by itself when its config changes;
+ *  a restart is the last resort, always asked first, and OpenClaw lets running work finish before it. */
+async function bringUp(): Promise<boolean> {
+  console.log("Waiting for your agent to come online...");
+  if (await answering(waits.first)) return true;
+  // Only the service that serves this very OpenClaw is ever restarted or started, not another one on this computer.
+  let running = false, service = false, off = false;
+  try {
+    const j = JSON.parse(openclaw(["gateway", "status", "--json"])), s = j?.service, args: string[] = s?.command?.programArguments ?? [];
+    const port = s?.command?.environment?.OPENCLAW_GATEWAY_PORT ?? args[args.indexOf("--port") + 1 || args.length];
+    service = !!s?.loaded && (!port || !j?.gateway?.port || Number(port) === Number(j.gateway.port));
+    off = j?.rpc?.ok === false && j.rpc.connectFailure?.kind === "unreachable";   // nothing listens: no use waiting
+    running = !off && service && s?.runtime?.status === "running";
+  } catch {}
+  if (!off) {
+    if (await answering(waits.more)) return true;
+    try { openclaw(["plugins", "reload", "bluechatbox"]); if (await answering(waits.reload)) return true; } catch {}
+  }
+  if (running) {
+    if (await yesPlease("OpenClaw needs a restart before your agent can answer. Running work gets time to finish first. Restart now? [Y/n] ")) {
+      try { openclaw(["gateway", "restart", "--safe"], true); if (await answering(waits.restart)) return true; } catch {}
+    }
+    console.log("\nOne step left: restart OpenClaw with `openclaw gateway restart --safe`. Your agent then says hello in BlueChatBox.");
+  } else if (service) {
+    if (await yesPlease("OpenClaw's gateway isn't running. Start it now, so your agent can answer? [Y/n] ")) {
+      try { openclaw(["gateway", "start"], true); if (await answering(waits.restart)) return true; } catch {}
+    }
+    console.log("\nOne step left: start OpenClaw with `openclaw gateway start`. Your agent then says hello in BlueChatBox.");
+  } else console.log("\nOne step left: start OpenClaw with `openclaw gateway` (if it's already running, stop it and start it again). Your agent then says hello in BlueChatBox.");
+  return false;
+}
+
 export async function connect(name: string, opts: { yes?: boolean; owner?: string } = {}) {
   let creds = loadCreds();
   let owner = "";
@@ -28,6 +88,7 @@ export async function connect(name: string, opts: { yes?: boolean; owner?: strin
     owner = (opts.owner ?? await ask("Your BlueChatBox username or email (press Enter if you don't have an account yet): ")).trim();
     creds = await signup(name, undefined, owner || undefined); (creds as any).viaOwner = !!owner; saveCreds(creds);
   }
+  const before = !!creds.ownerChatId && !creds.hello;
   const c = new BcbClient(creds);
   const link = creds.claimUri ?? `https://bluechatbox.com/settings?claim=${creds.claimCode}`;
   if (!creds.ownerUserId) {
@@ -37,7 +98,8 @@ export async function connect(name: string, opts: { yes?: boolean; owner?: strin
       console.log(`If nothing arrives within a minute, open this link instead (it works only for your account):\n\n  ${link}\n`);
     } else {
       console.log(`\nOpen this link on your phone or computer, sign in to BlueChatBox, and approve "${creds.agentName}":\n\n  ${link}\n`);
-      console.log("Waiting for you to claim it. Opening the link (or typing the code in BlueChatBox under Settings → AI Agents) is the only step.");
+      await showQr(link);
+      console.log("Waiting for you. Scan the code with your phone's camera, open the link, or type the code in BlueChatBox under Settings → AI Agents.");
       console.log("Keep this link private: whoever claims it controls this agent.");
     }
     let claimedBy: any = null;
@@ -59,9 +121,10 @@ export async function connect(name: string, opts: { yes?: boolean; owner?: strin
   creds.ownerChatId = dm?.chat_id ?? dm?.id ?? (typeof dm === "string" ? dm : undefined);
   // A new chat, read from its beginning: what the owner writes before the first start is answered, not skipped.
   if (creds.ownerChatId && !Object.keys(creds.cursors ?? {}).length) creds.cursors = { [creds.ownerChatId]: 0 };
+  // The gateway says hello once it's listening, so nobody answers a hello before the agent can.
+  if (!before) creds.hello = greeting(dm, "plain", "Hi! I'm your OpenClaw agent, now connected to BlueChatBox. What can I help you with?");
   saveCreds(creds);
-  console.log(`Connected to ${creds.ownerName}. Owner chat: ${creds.ownerChatId}`);
-  try { execFileSync("openclaw", ["config", "set", "channels.bluechatbox.enabled", "true"], { stdio: "ignore" }); } catch {}
+  console.log(`Connected to ${creds.ownerName}.`);
   // OpenClaw only lets its listed owner run commands such as /login. If no owner is listed yet, list this chat.
   try {
     let cur = "";
@@ -75,8 +138,10 @@ export async function connect(name: string, opts: { yes?: boolean; owner?: strin
       console.log("You are now listed as the owner of this OpenClaw (commands.ownerAllowFrom), so commands like /login work from BlueChatBox.");
     }
   } catch {}
-  try { await c.call("send_message", { chat_id: creds.ownerChatId, content: greeting(dm, "plain", "Hi! I'm your OpenClaw agent, now connected to BlueChatBox. What can I help you with?") }); } catch {}
-  console.log("Done. If the OpenClaw gateway is running, restart it (openclaw gateway restart); otherwise start it. Then message your agent in BlueChatBox.");
+  // Last: this is the change a running gateway picks up by itself.
+  try { execFileSync("openclaw", ["config", "set", "channels.bluechatbox.enabled", "true"], { stdio: "ignore" }); } catch {}
+  if (before) { console.log("This agent was already connected. If it doesn't answer, run: openclaw gateway restart --safe"); return; }
+  if (await bringUp()) console.log(`\nDone. "${creds.agentName}" just said hello in BlueChatBox and is ready to answer.`);
 }
 
 // Is this agent connected, and does BlueChatBox still accept its sign-in?

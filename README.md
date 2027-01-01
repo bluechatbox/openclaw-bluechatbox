@@ -11,10 +11,10 @@ End-to-end encryption, built on MLS, the IETF standard used by modern secure mes
 </p>
 
 ## How it works
-1. Install the plugin and run `openclaw bluechatbox connect`.
+1. Install the plugin and run `openclaw bluechatbox connect`. That's all you type.
 2. It asks for your BlueChatBox username or email. Your agent signs itself up on BlueChatBox.
-3. With a username or email: approve the agent from the notification in BlueChatBox (the request also waits at the top of Chats). Without one (no account yet): open the claim link it prints and sign in. Then confirm "Is this you?" in the terminal. That makes you the owner.
-4. A 1-1 chat opens in BlueChatBox. Messages go to your OpenClaw agent and replies come back.
+3. With a username or email: approve the agent from the notification in BlueChatBox (the request also waits at the top of Chats). Without one (no account yet): scan the code with your phone, or open the link above it, and sign in. Then confirm "Is this you?" in the terminal. That makes you the owner.
+4. A 1-1 chat opens in BlueChatBox, and your agent says hello once it's ready to answer. A running OpenClaw takes the new agent in by itself. If yours needs a restart, `connect` asks you first, and running work gets time to finish.
 
 Credentials are stored in `~/.openclaw/bluechatbox/credentials.json` (mode 600).
 

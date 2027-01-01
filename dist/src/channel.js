@@ -19,7 +19,7 @@ import { asVoiceNote, ttsVoice } from "./voice.js";
 import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.23";
+const PLUGIN_VERSION = "0.9.24";
 const isStop = (t) => {
   try {
     return commandSdk.isAbortRequestText?.(t) === true;
@@ -958,6 +958,20 @@ const bluechatboxPlugin = {
         creds.cursors = { ...after };
         saveCreds(creds);
       } catch {
+      }
+      if (creds.hello) await new Promise((r) => {
+        const t = setTimeout(r, 2e3);
+        signal.addEventListener("abort", () => {
+          clearTimeout(t);
+          r();
+        }, { once: true });
+      });
+      if (creds.hello && !signal.aborted) try {
+        await client.call("send_message", { chat_id: creds.ownerChatId, content: creds.hello });
+        delete creds.hello;
+        saveCreds(creds);
+      } catch (e) {
+        if (!signal.aborted) ctx.log?.warn?.(`bluechatbox: couldn't say hello yet: ${String(e?.message ?? e).slice(0, 160)}`);
       }
       const lanes = /* @__PURE__ */ new Map();
       const urgent = (m) => {

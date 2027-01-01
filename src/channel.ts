@@ -20,7 +20,7 @@ import * as commandSdk from "openclaw/plugin-sdk/command-primitives-runtime";
 import { renderMessagePresentationFallbackText } from "openclaw/plugin-sdk/interactive-runtime";
 
 const ID = "bluechatbox";
-const PLUGIN_VERSION = "0.9.23";
+const PLUGIN_VERSION = "0.9.24";
 
 // "stop", "/stop", "please stop"… in the languages OpenClaw knows.
 const isStop = (t: string) => { try { return (commandSdk as any).isAbortRequestText?.(t) === true; } catch { return false; } };
@@ -829,6 +829,13 @@ export const bluechatboxPlugin: any = {
         for (const m of prime) { after[m.chat_id] = Math.max(after[m.chat_id] ?? 0, m.seq ?? 0); }
         creds.cursors = { ...after }; saveCreds(creds);
       } catch { /* ignore */ }
+      // Just connected: the first hello, now that an answer to it will be read.
+      // OpenClaw can start a channel twice in a row while it takes in new settings, so wait a moment and then finish the send.
+      if (creds.hello) await new Promise<void>(r => { const t = setTimeout(r, 2000); signal.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true }); });
+      if (creds.hello && !signal.aborted) try {
+        await client.call("send_message", { chat_id: creds.ownerChatId, content: creds.hello });
+        delete creds.hello; saveCreds(creds);
+      } catch (e: any) { if (!signal.aborted) ctx.log?.warn?.(`bluechatbox: couldn't say hello yet: ${String(e?.message ?? e).slice(0, 160)}`); }
 
       // Replies in different chats are written at the same time. Within one chat, messages are handed to OpenClaw in
       // order: `lanes` holds each chat's queue. In the owner's own chats the next message is handed over as soon as

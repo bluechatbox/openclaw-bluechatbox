@@ -20,6 +20,7 @@ export type Creds = {
   ownerChatId?: string;
   ownerUserId?: string;
   ownerName?: string;
+  hello?: string;            // the first hello, until the gateway has sent it (see connect.ts)
   claimCode?: string;
   claimUri?: string;
   e2eDevice?: string;        // this install's end-to-end encryption device (see e2e.ts)
